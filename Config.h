@@ -148,7 +148,7 @@ static constexpr uint32_t kAuthorizedIPTtlMs = 36000000;
 ////////// Consumer endpoint (/authorized-ips) //////////
 
 // Shared secret for ?key=... on the consumer endpoint. Change before deploying (120 character maximum).
-static constexpr const char* const kConsumerSecret = "ODtjxhDgOIBuGgtuAPNYMzX7H6G3DOvLBTgi2gaxA90";
+static constexpr const char* const kConsumerSecret = "CHANGE_ME";
 
 // Source IPs permitted to read the authorized-IP list. Seed for the runtime-editable
 // consumer allowlist (see Acl.h), mirroring the admin seed above.
