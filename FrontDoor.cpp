@@ -11,9 +11,12 @@
 #include <Arduino.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <lwip/sockets.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 #include <string.h>
 
 static const char* TAG = "frontdoor";
@@ -32,6 +35,19 @@ struct ThrottleSlot {
 
 static ThrottleSlot s_ring[kThrottleRingSize];
 static uint16_t s_ringHead = 0;
+
+// Per-IP request budgets, guarded by s_gateLock.
+struct RequestSlot {
+    uint32_t ip;               // network byte order; 0 = unused
+    uint32_t generalStartMs;
+    uint32_t ceremonyStartMs;
+    uint16_t generalCount;
+    uint16_t ceremonyCount;
+};
+
+static RequestSlot s_reqRing[kThrottleRingSize];
+static uint16_t s_reqHead = 0;
+static uint32_t s_rateLimitLogs = 0;
 
 // ---------------------------------------------------------------------------
 // Locking - stores are read from httpd/loop AND the Ethernet RX task, so all
@@ -110,6 +126,55 @@ static bool throttle_admit_locked(uint32_t ip) {
 
     ++slot->count;
     return true;
+}
+
+// Find or claim the per-IP request-budget slot. LOCKED: caller holds s_gateLock.
+static RequestSlot* request_slot_locked(uint32_t ip, uint32_t now) {
+    for (uint16_t i = 0; i < kThrottleRingSize; ++i) {
+        if (s_reqRing[i].ip == ip) return &s_reqRing[i];
+    }
+    RequestSlot* slot = nullptr;
+    for (uint16_t i = 0; i < kThrottleRingSize; ++i) {
+        if (s_reqRing[i].ip == 0) {
+            slot = &s_reqRing[i];
+            break;
+        }
+    }
+    if (!slot) {
+        slot = &s_reqRing[s_reqHead];
+        s_reqHead = (uint16_t)((s_reqHead + 1) % kThrottleRingSize);
+    }
+    slot->ip = ip;
+    slot->generalStartMs = now;
+    slot->ceremonyStartMs = now;
+    slot->generalCount = 0;
+    slot->ceremonyCount = 0;
+    return slot;
+}
+
+// Charge one request (and a ceremony credit when requested); false if over budget.
+static bool request_budget_take(uint32_t ip, bool ceremony) {
+    if (ip == 0) return false;
+    const uint32_t now = millis();
+    bool ok = false;
+    portENTER_CRITICAL(&s_gateLock);
+    RequestSlot* slot = request_slot_locked(ip, now);
+    if ((uint32_t)(now - slot->generalStartMs) >= kRequestWindowMs) {
+        slot->generalStartMs = now;
+        slot->generalCount = 0;
+    }
+    if ((uint32_t)(now - slot->ceremonyStartMs) >= kCeremonyWindowMs) {
+        slot->ceremonyStartMs = now;
+        slot->ceremonyCount = 0;
+    }
+    if (slot->generalCount < kMaxRequestsPerWindowPerIP &&
+        (!ceremony || slot->ceremonyCount < kMaxCeremonyRequestsPerWindowPerIP)) {
+        ++slot->generalCount;
+        if (ceremony) ++slot->ceremonyCount;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_gateLock);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -339,6 +404,128 @@ void frontdoor_clear_failures(uint32_t ip) {
     portEXIT_CRITICAL(&s_gateLock);
 }
 
+// Independent connection watchdog: shutdown()s sockets past lifetime or body deadline.
+// The mutex serializes shutdown with close_fn so a closed/reused fd cannot be signalled.
+
+static const uint16_t kConnWatchSlots = 16;
+static const uint32_t kConnWatchPeriodMs = 50;
+
+struct ConnWatchEntry {
+    int      fd;
+    uint32_t ip;               // network byte order (for logging)
+    int64_t  openedAtUs;       // esp_timer_get_time() at accept
+    int64_t  bodyDeadlineUs;   // handler's absolute body deadline, or 0
+    bool     active;
+    bool     killed;           // shutdown() already issued for this connection
+};
+
+static ConnWatchEntry s_connWatch[kConnWatchSlots];
+static SemaphoreHandle_t s_connWatchLock = nullptr;
+static bool s_connWatchTaskOk = false;
+
+static void conn_watchdog_task(void* arg) {
+    (void)arg;
+    uint32_t logged = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(kConnWatchPeriodMs));
+        if (!s_connWatchLock) continue;
+        const int64_t now = esp_timer_get_time();
+        bool doLog = false;
+        int logFd = -1;
+        uint32_t logIp = 0;
+
+        xSemaphoreTake(s_connWatchLock, portMAX_DELAY);
+        for (uint16_t i = 0; i < kConnWatchSlots; ++i) {
+            ConnWatchEntry& e = s_connWatch[i];
+            if (!e.active || e.killed) continue;
+            int64_t limitUs = e.openedAtUs + (int64_t)kHttpConnectionMaxLifetimeMs * 1000;
+            if (e.bodyDeadlineUs > 0 && e.bodyDeadlineUs < limitUs) {
+                limitUs = e.bodyDeadlineUs;
+            }
+            if (now >= limitUs) {
+                e.killed = true;
+                shutdown(e.fd, SHUT_RDWR);   // wake a blocked recv/TLS read; close_fn closes
+                if (logged < 8) {
+                    ++logged;
+                    doLog = true;
+                    logFd = e.fd;
+                    logIp = e.ip;
+                }
+            }
+        }
+        xSemaphoreGive(s_connWatchLock);
+
+        if (doLog) {
+            char ipBuf[16];
+            ipv4_to_string(logIp, ipBuf, sizeof(ipBuf));
+            Log.printf("[gate] watchdog closed connection from %s (fd %d; lifetime/body deadline)\n",
+                       ipBuf, logFd);
+        }
+    }
+}
+
+static bool conn_watch_register(int sockfd, uint32_t ip) {
+    if (!s_connWatchLock || sockfd < 0) return false;
+    bool ok = false;
+    xSemaphoreTake(s_connWatchLock, portMAX_DELAY);
+    for (uint16_t i = 0; i < kConnWatchSlots; ++i) {
+        if (!s_connWatch[i].active) {
+            s_connWatch[i].fd = sockfd;
+            s_connWatch[i].ip = ip;
+            s_connWatch[i].openedAtUs = esp_timer_get_time();
+            s_connWatch[i].bodyDeadlineUs = 0;
+            s_connWatch[i].active = true;
+            s_connWatch[i].killed = false;
+            ok = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_connWatchLock);
+    return ok;
+}
+
+static void conn_watch_unregister(int sockfd) {
+    if (!s_connWatchLock || sockfd < 0) return;
+    xSemaphoreTake(s_connWatchLock, portMAX_DELAY);
+    for (uint16_t i = 0; i < kConnWatchSlots; ++i) {
+        if (s_connWatch[i].active && s_connWatch[i].fd == sockfd) {
+            s_connWatch[i].active = false;
+            s_connWatch[i].bodyDeadlineUs = 0;
+            s_connWatch[i].killed = false;
+            break;
+        }
+    }
+    xSemaphoreGive(s_connWatchLock);
+}
+
+bool frontdoor_watchdog_ready() {
+    return s_connWatchTaskOk;
+}
+
+void frontdoor_conn_body_deadline(int sockfd, int64_t deadlineUs) {
+    if (!s_connWatchLock || sockfd < 0 || deadlineUs <= 0) return;
+    xSemaphoreTake(s_connWatchLock, portMAX_DELAY);
+    for (uint16_t i = 0; i < kConnWatchSlots; ++i) {
+        if (s_connWatch[i].active && s_connWatch[i].fd == sockfd) {
+            s_connWatch[i].bodyDeadlineUs = deadlineUs;
+            break;
+        }
+    }
+    xSemaphoreGive(s_connWatchLock);
+}
+
+void frontdoor_conn_body_done(int sockfd) {
+    if (!s_connWatchLock || sockfd < 0) return;
+    xSemaphoreTake(s_connWatchLock, portMAX_DELAY);
+    for (uint16_t i = 0; i < kConnWatchSlots; ++i) {
+        if (s_connWatch[i].active && s_connWatch[i].fd == sockfd) {
+            s_connWatch[i].bodyDeadlineUs = 0;
+            break;
+        }
+    }
+    xSemaphoreGive(s_connWatchLock);
+}
+
 // ---------------------------------------------------------------------------
 // Public interface
 // ---------------------------------------------------------------------------
@@ -348,6 +535,21 @@ void frontdoor_clear_failures(uint32_t ip) {
 void frontdoor_begin() {
     memset(s_ring, 0, sizeof(s_ring));
     s_ringHead = 0;
+    memset(s_reqRing, 0, sizeof(s_reqRing));
+    s_reqHead = 0;
+    s_rateLimitLogs = 0;
+
+    memset(s_connWatch, 0, sizeof(s_connWatch));
+    if (!s_connWatchLock) {
+        s_connWatchLock = xSemaphoreCreateMutex();
+    }
+    if (s_connWatchLock && !s_connWatchTaskOk) {
+        s_connWatchTaskOk =
+            (xTaskCreate(conn_watchdog_task, "conn_wd", 4096, nullptr, 2, nullptr) == pdPASS);
+    }
+    if (!s_connWatchTaskOk) {
+        Log.println("[gate] FATAL: could not start the connection watchdog task");
+    }
 
     // Blocklist in PSRAM; a failed allocation makes frontdoor_blocked() fail closed.
     const size_t blocklistBytes = (size_t)kBlocklistSlots * sizeof(uint32_t);
@@ -618,6 +820,19 @@ static bool request_is_json(httpd_req_t* req) {
     return header_value_is(mt, "application/json");
 }
 
+// Match an auth ceremony route path, with optional query string.
+static bool uri_is_auth_ceremony(const char* uri) {
+    if (!uri) return false;
+    static const char* const kRoutes[] = { "/auth/start", "/auth/finish", "/auth/cancel" };
+    for (size_t i = 0; i < sizeof(kRoutes) / sizeof(kRoutes[0]); ++i) {
+        const size_t n = strlen(kRoutes[i]);
+        if (strncmp(uri, kRoutes[i], n) == 0 && (uri[n] == '\0' || uri[n] == '?')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool frontdoor_admit_request(httpd_req_t* req) {
     return frontdoor_admit_request_ex(req, /*allowCrossSite=*/false);
 }
@@ -676,6 +891,16 @@ bool frontdoor_admit_request_ex(httpd_req_t* req, bool allowCrossSite) {
         ipv4_to_string(ip, ipBuf, sizeof(ipBuf));
         Log.printf("[gate] refused a request from %s (over the connection budget)\n",
                       ipBuf);
+    } else if (!request_budget_take(ip, uri_is_auth_ceremony(req->uri))) {
+        // Not blocklisted or counted as an auth failure; caller drops the connection.
+        status = "429 Too Many Requests";
+        body = "{\"error\":\"rate_limited\"}";
+        if (s_rateLimitLogs < 8) {
+            ++s_rateLimitLogs;
+            char ipBuf[16];
+            ipv4_to_string(ip, ipBuf, sizeof(ipBuf));
+            Log.printf("[gate] refused a request from %s (per-IP request budget)\n", ipBuf);
+        }
     } else {
         return true;
     }
@@ -692,9 +917,14 @@ esp_err_t frontdoor_on_open(httpd_handle_t hd, int sockfd) {
     // Half of the L2 gate's "SYNs charged" pair.
     ++s_connOpens;
 
+    if (sockfd < 0) {
+        Log.println("[gate] connection accepted with an invalid socket");
+        return ESP_FAIL;
+    }
+
     // Disable Nagle: a short body would otherwise wait for the peer's delayed ACK.
     // Set per-socket once here (covers keep-alive reuse); log the failure once.
-    if (sockfd >= 0) {
+    {
         const int one = 1;
         if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
             static bool loggedNoDelay = false;
@@ -709,6 +939,13 @@ esp_err_t frontdoor_on_open(httpd_handle_t hd, int sockfd) {
     // One accepted connection. Under HTTPS the return value is DISCARDED, so this
     // only accounts (blocklist + throttle) and logs; enforcement is per-request.
     uint32_t ip = frontdoor_peer_ipv4(sockfd);
+    // Register every accepted socket, including unidentified/blocked/over-budget peers, so
+    // a slow request on any connection is bounded by the watchdog.
+    if (!conn_watch_register(sockfd, ip)) {
+        shutdown(sockfd, SHUT_RDWR);
+        Log.println("[gate] connection watchdog table unavailable; closed new connection");
+        return ESP_FAIL;
+    }
     if (ip == 0) {
         // Unidentifiable peer -> fail closed.
         Log.println("[gate] connection from an unidentified peer; its requests will be refused");
@@ -739,6 +976,10 @@ void frontdoor_on_close(httpd_handle_t hd, int sockfd) {
     (void)hd;
 
     ++s_connCloses;
+
+    // Clear the watchdog entry BEFORE closing the fd (under the same mutex the watchdog
+    // holds while calling shutdown) so the fd cannot be closed/reused underneath it.
+    conn_watch_unregister(sockfd);
 
     // close_fn REPLACES httpd's default close(), so this hook must close the socket.
     if (sockfd >= 0) {

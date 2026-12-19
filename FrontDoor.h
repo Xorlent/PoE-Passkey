@@ -113,4 +113,13 @@ bool frontdoor_admit_request_ex(httpd_req_t* req, bool allowCrossSite);
 esp_err_t frontdoor_on_open(httpd_handle_t hd, int sockfd);
 void frontdoor_on_close(httpd_handle_t hd, int sockfd);
 
+// Independent watchdog; shutdown()s sockets that exceed the connection lifetime or an
+// armed body-read deadline. Returns false only if its task/mutex could not be created.
+bool frontdoor_watchdog_ready();
+
+// Arm/clear a body-read deadline (absolute esp_timer_get_time() microseconds) for an
+// accepted connection; the watchdog closes the socket at that deadline unless cleared.
+void frontdoor_conn_body_deadline(int sockfd, int64_t deadlineUs);
+void frontdoor_conn_body_done(int sockfd);
+
 #endif // FRONTDOOR_H

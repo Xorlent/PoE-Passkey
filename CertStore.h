@@ -13,11 +13,16 @@
 
 #include <stddef.h>
 
-// Per-blob size cap (NVS single-entry limit is ~4 KB). Sized for an ECDSA P-256
-// identity plus a chain. ECDSA is the supported key type; a large RSA key + chain
-// will not fit.
-#define MAX_CERT_PEM_LEN 3500
-#define MAX_KEY_PEM_LEN  3500
+// Per-blob size cap (NVS blobs may span pages; the limits below fit the 32 KB nvs_tls
+// partition with room for two sealed records). Sized for an ECDSA P-384 leaf plus a public
+// CA chain: a P-384 leaf is ~0.8-1 KB of PEM, but an RSA 4096 CA certificate is ~2-2.5 KB
+// and public CAs often send 3-5 certificates (leaf + intermediates + cross-signed roots),
+// so 12288 bytes holds a full DigiCert/Thawte-style chain (~10-11 KB with an RSA leaf, less
+// with a P-384 leaf). Key policy: the leaf certificate and private key must be ECDSA P-384
+// (secp384r1); CA certificates may be RSA (>= 2048-bit) or ECDSA P-384/P-521, but ECDSA
+// P-256 CA keys are rejected (aligned with Chrome's March 2027 root-store change).
+#define MAX_CERT_PEM_LEN 12288
+#define MAX_KEY_PEM_LEN  2048
 
 typedef enum {
     CERT_MATERIAL_NONE = 0,    // nothing stored
@@ -57,7 +62,7 @@ void certstore_clear_burn_latch();
 bool certstore_wipe_partition();
 
 // Remove imported material. The device then has no TLS identity and halts at boot
-// until `import` runs again.
+// until `import` runs again. certstore_clear_key() erases the whole nvs_tls partition.
 bool certstore_clear_cert();
 bool certstore_clear_key();
 
@@ -65,5 +70,18 @@ bool certstore_clear_key();
 // ("3F:...:9A"). `pem` must be NUL-terminated at `len`. False on parse error or
 // a too-small `out` (untouched).
 bool certstore_cert_fingerprint(const char* pem, size_t len, char* out, size_t cap);
+
+// Enforce the TLS key policy:
+//   - leaf certificate (first in `certPem`): ECDSA P-384 (secp384r1)
+//   - `keyPem`: the matching ECDSA P-384 private key for the leaf
+//   - CA certificates in `certPem` (intermediates/roots): RSA (>= 2048-bit) or ECDSA
+//     P-384/P-521; ECDSA P-256 (and other weak curves / small RSA keys) are rejected.
+// Leaf and key P-384 keeps the device's own identity off P-256; allowing RSA / P-384 /
+// P-521 CA certificates lets chains from public CAs (DigiCert, Thawte, Sectigo, ...) work
+// while still rejecting P-256 CA keys. `pem` buffers must be NUL-terminated at
+// `certLen`/`keyLen`. On failure returns false and writes a human-readable reason to `why`.
+bool certstore_validate_tls_policy(const char* certPem, size_t certLen,
+                                   const char* keyPem, size_t keyLen,
+                                   char* why, size_t whyCap);
 
 #endif // CERTSTORE_H

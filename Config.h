@@ -74,6 +74,23 @@ static constexpr bool kRuntimeAllowlistEdits = true;
 // Set to false to allow any address.
 static constexpr bool kAdminIPsNonPublicOnly = true;
 
+////////// Security gate: HTTP request/connection abuse limits //////////
+
+// Max time to receive an HTTP request body after the first read (ms).
+static constexpr uint32_t kHttpBodyReadTimeoutMs = 2000;
+
+// Max lifetime of one accepted HTTPS connection, enforced by the RTOS watchdog.
+static constexpr uint32_t kHttpConnectionMaxLifetimeMs = 5000;
+
+// TLS handshake timeout for esp_https_server (ms).
+static constexpr uint32_t kTlsHandshakeTimeoutMs = 3000;
+
+// Per-IP HTTP request limits; auth ceremony routes also consume the ceremony budget.
+static constexpr uint32_t kRequestWindowMs = 1000;
+static constexpr uint16_t kMaxRequestsPerWindowPerIP = 20;
+static constexpr uint32_t kCeremonyWindowMs = 10000;
+static constexpr uint16_t kMaxCeremonyRequestsPerWindowPerIP = 50;
+
 ////////// Security gate: rate limiting (per-IP throttle, circular RAM ring) //////////
 
 // Time window (milliseconds) over which connection attempts are counted.
@@ -131,7 +148,7 @@ static constexpr uint32_t kAuthorizedIPTtlMs = 36000000;
 ////////// Consumer endpoint (/authorized-ips) //////////
 
 // Shared secret for ?key=... on the consumer endpoint. Change before deploying (120 character maximum).
-static constexpr const char* const kConsumerSecret = "CHANGE_ME";
+static constexpr const char* const kConsumerSecret = "ODtjxhDgOIBuGgtuAPNYMzX7H6G3DOvLBTgi2gaxA90";
 
 // Source IPs permitted to read the authorized-IP list. Seed for the runtime-editable
 // consumer allowlist (see Acl.h), mirroring the admin seed above.

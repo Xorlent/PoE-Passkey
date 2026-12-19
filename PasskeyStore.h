@@ -15,7 +15,17 @@
 #define MAX_STORED_CRED_ID_LEN 255 // credIdLen is a uint8_t; anything longer would wrap
 #define MAX_EMAIL_LEN   128
 #define USER_HANDLE_LEN 32
-#define PASSKEY_CRED_MAGIC 0x50415353U  // "PASS"
+#define PASSKEY_PUBKEY_LEN 48      // P-384 coordinate size; ES256 uses the first 32 bytes
+
+// Credential algorithm codes (persisted in StoredCredential::alg).
+#define PASSKEY_ALG_ES256 1        // COSE alg -7, crv 1 (P-256)
+#define PASSKEY_ALG_ES384 2        // COSE alg -35, crv 2 (P-384) - preferred
+
+// Current record magic ("PAS2"). Legacy firmware wrote PASSKEY_CRED_MAGIC_V1 ("PASS")
+// records with 32-byte P-256-only coordinates; those are still read (as ES256) and are
+// rewritten in the current format on the next counter/credential update.
+#define PASSKEY_CRED_MAGIC_V1 0x50415353U
+#define PASSKEY_CRED_MAGIC    0x50415332U
 
 // Per-credential state kept OUTSIDE the persisted record (so it can change size):
 //   usedThisBoot  1/0/-1 = authenticated since boot / not / unknown.
@@ -24,14 +34,16 @@
 struct CredRuntime {
     int8_t   usedThisBoot;
     bool     disabled;
+    bool     stateMalformed;   // persisted state invalid (fail closed)
     uint32_t lastSeenUnix;
 };
 struct StoredCredential {
     uint32_t magic;
     uint8_t  credId[MAX_CRED_ID_LEN];
     uint8_t  credIdLen;
-    uint8_t  pubX[32];
-    uint8_t  pubY[32];
+    uint8_t  alg;                          // PASSKEY_ALG_ES256 or PASSKEY_ALG_ES384
+    uint8_t  pubX[PASSKEY_PUBKEY_LEN];     // big-endian x; ES256 uses [0..32)
+    uint8_t  pubY[PASSKEY_PUBKEY_LEN];     // big-endian y; ES256 uses [0..32)
     uint32_t signCount;
     uint8_t  userHandle[USER_HANDLE_LEN];
     uint8_t  userHandleLen;
@@ -53,8 +65,12 @@ bool   cred_lookup_ex(const uint8_t* credId, size_t credIdLen, StoredCredential*
 // Disable / re-enable a credential (reversible counterpart of cred_delete). Re-enrollment
 // does not clear this.
 bool   cred_set_disabled(const uint8_t* credId, size_t credIdLen, bool disabled);
-bool   cred_update_counter(const uint8_t* credId, size_t credIdLen,
-                           uint32_t newSignCount, uint32_t lastUsedAtMs);
+// Validate and persist an assertion signature counter atomically under the credential
+// mutex: received > stored when either is nonzero (0->0 accepted), updating all copies.
+// No writes on rejection; *cloneDetected is set on a counter rejection.
+bool   cred_accept_counter(const uint8_t* credId, size_t credIdLen,
+                           uint32_t receivedSignCount, uint32_t lastUsedAtMs,
+                           bool* cloneDetected);
 // Number of stored credentials.
 size_t cred_count();
 // Revoke a credential by ID. True if removed.

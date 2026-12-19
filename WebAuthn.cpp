@@ -156,6 +156,284 @@ static int json_get_str(const uint8_t* s, size_t n, const char* key,
     return -1;
 }
 
+// Strict top-level JSON parser for clientDataJSON: structural validation, bounded fields,
+// and duplicate security-field rejection. Used for register and auth finishes.
+
+struct JsonCursor {
+    const uint8_t* p;
+    const uint8_t* end;
+};
+
+static void json_skip_ws(JsonCursor& c) {
+    while (c.p < c.end) {
+        const uint8_t ch = *c.p;
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') ++c.p;
+        else break;
+    }
+}
+
+static int json_hex_val(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Parse a JSON string; out == nullptr validates/skips, otherwise output is bounded.
+static bool json_parse_string(JsonCursor& c, char* out, size_t maxLen, size_t* outLen) {
+    if (c.p >= c.end || *c.p != '"') return false;
+    ++c.p;
+    size_t o = 0;
+    while (c.p < c.end) {
+        const uint8_t ch = *c.p++;
+        if (ch == '"') {
+            if (out) {
+                if (o > maxLen) return false;
+                out[o] = 0;
+            }
+            if (outLen) *outLen = o;
+            return true;
+        }
+        if (ch < 0x20) return false;
+        uint8_t decoded = ch;
+        if (ch == '\\') {
+            if (c.p >= c.end) return false;
+            const uint8_t e = *c.p++;
+            switch (e) {
+                case '"':  decoded = '"'; break;
+                case '\\': decoded = '\\'; break;
+                case '/':  decoded = '/'; break;
+                case 'b':  decoded = '\b'; break;
+                case 'f':  decoded = '\f'; break;
+                case 'n':  decoded = '\n'; break;
+                case 'r':  decoded = '\r'; break;
+                case 't':  decoded = '\t'; break;
+                case 'u': {
+                    if ((size_t)(c.end - c.p) < 4) return false;
+                    uint32_t cp = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const int hv = json_hex_val(c.p[i]);
+                        if (hv < 0) return false;
+                        cp = (cp << 4) | (uint32_t)hv;
+                    }
+                    c.p += 4;
+                    decoded = (cp <= 0x7F) ? (uint8_t)cp : (uint8_t)'?';
+                    break;
+                }
+                default: return false;
+            }
+        }
+        if (out) {
+            if (o >= maxLen) return false;
+            out[o++] = (char)decoded;
+        }
+    }
+    return false;
+}
+
+static bool json_skip_value(JsonCursor& c, int depth);
+
+static bool json_skip_number(JsonCursor& c) {
+    if (c.p < c.end && *c.p == '-') ++c.p;
+    if (c.p >= c.end) return false;
+    if (*c.p == '0') {
+        ++c.p;
+        if (c.p < c.end && *c.p >= '0' && *c.p <= '9') return false;
+    } else if (*c.p >= '1' && *c.p <= '9') {
+        while (c.p < c.end && *c.p >= '0' && *c.p <= '9') ++c.p;
+    } else {
+        return false;
+    }
+    if (c.p < c.end && *c.p == '.') {
+        ++c.p;
+        if (c.p >= c.end || *c.p < '0' || *c.p > '9') return false;
+        while (c.p < c.end && *c.p >= '0' && *c.p <= '9') ++c.p;
+    }
+    if (c.p < c.end && (*c.p == 'e' || *c.p == 'E')) {
+        ++c.p;
+        if (c.p < c.end && (*c.p == '+' || *c.p == '-')) ++c.p;
+        if (c.p >= c.end || *c.p < '0' || *c.p > '9') return false;
+        while (c.p < c.end && *c.p >= '0' && *c.p <= '9') ++c.p;
+    }
+    return true;
+}
+
+static bool json_skip_literal(JsonCursor& c, const char* lit) {
+    const size_t n = strlen(lit);
+    if ((size_t)(c.end - c.p) < n || memcmp(c.p, lit, n) != 0) return false;
+    c.p += n;
+    return true;
+}
+
+static bool json_skip_object(JsonCursor& c, int depth) {
+    ++c.p;
+    json_skip_ws(c);
+    if (c.p < c.end && *c.p == '}') { ++c.p; return true; }
+    for (;;) {
+        if (!json_parse_string(c, nullptr, 0, nullptr)) return false;
+        json_skip_ws(c);
+        if (c.p >= c.end || *c.p != ':') return false;
+        ++c.p;
+        json_skip_ws(c);
+        if (!json_skip_value(c, depth + 1)) return false;
+        json_skip_ws(c);
+        if (c.p >= c.end) return false;
+        if (*c.p == '}') { ++c.p; return true; }
+        if (*c.p != ',') return false;
+        ++c.p;
+        json_skip_ws(c);
+        if (c.p >= c.end || *c.p == '}') return false;
+    }
+}
+
+static bool json_skip_array(JsonCursor& c, int depth) {
+    ++c.p;
+    json_skip_ws(c);
+    if (c.p < c.end && *c.p == ']') { ++c.p; return true; }
+    for (;;) {
+        if (!json_skip_value(c, depth + 1)) return false;
+        json_skip_ws(c);
+        if (c.p >= c.end) return false;
+        if (*c.p == ']') { ++c.p; return true; }
+        if (*c.p != ',') return false;
+        ++c.p;
+        json_skip_ws(c);
+        if (c.p >= c.end || *c.p == ']') return false;
+    }
+}
+
+static bool json_skip_value(JsonCursor& c, int depth) {
+    if (depth > 8 || c.p >= c.end) return false;
+    switch (*c.p) {
+        case '"': return json_parse_string(c, nullptr, 0, nullptr);
+        case '{': return json_skip_object(c, depth);
+        case '[': return json_skip_array(c, depth);
+        case 't': return json_skip_literal(c, "true");
+        case 'f': return json_skip_literal(c, "false");
+        case 'n': return json_skip_literal(c, "null");
+        default:
+            return (*c.p == '-' || (*c.p >= '0' && *c.p <= '9')) && json_skip_number(c);
+    }
+}
+
+struct ClientDataInfo {
+    size_t typeLen, challengeLen, originLen;
+    bool hasType, hasChallenge, hasOrigin;
+    bool hasCrossOrigin, crossOrigin;
+    bool hasTopOrigin;
+};
+
+static bool cd_fail(char* why, size_t whyCap, const char* msg) {
+    if (why && whyCap) snprintf(why, whyCap, "%s", msg);
+    return false;
+}
+
+static bool json_key_is(const char* k, size_t n, const char* want) {
+    const size_t wl = strlen(want);
+    return n == wl && memcmp(k, want, wl) == 0;
+}
+
+// Enforce clientDataJSON policy: required strings; crossOrigin false/absent; no topOrigin.
+static bool parse_client_data_json(const uint8_t* d, size_t n,
+                                   char* typeOut, size_t typeCap,
+                                   char* challengeOut, size_t challengeCap,
+                                   char* originOut, size_t originCap,
+                                   ClientDataInfo* info, char* why, size_t whyCap) {
+    if (why && whyCap) why[0] = 0;
+    memset(info, 0, sizeof(*info));
+    JsonCursor c = { d, d + n };
+    json_skip_ws(c);
+    if (c.p >= c.end || *c.p != '{') {
+        return cd_fail(why, whyCap, "not a JSON object");
+    }
+    ++c.p;
+    json_skip_ws(c);
+    if (c.p < c.end && *c.p == '}') {
+        return cd_fail(why, whyCap, "missing type/challenge/origin");
+    }
+
+    for (;;) {
+        json_skip_ws(c);
+        char key[64];
+        size_t keyLen = 0;
+        if (!json_parse_string(c, key, sizeof(key) - 1, &keyLen)) {
+            return cd_fail(why, whyCap, "malformed or oversized JSON key");
+        }
+        json_skip_ws(c);
+        if (c.p >= c.end || *c.p != ':') return cd_fail(why, whyCap, "expected ':'");
+        ++c.p;
+        json_skip_ws(c);
+
+        if (json_key_is(key, keyLen, "type")) {
+            if (info->hasType) return cd_fail(why, whyCap, "duplicate \"type\"");
+            if (!json_parse_string(c, typeOut, typeCap - 1, &info->typeLen)) {
+                return cd_fail(why, whyCap, "\"type\" must be a fitting string");
+            }
+            info->hasType = true;
+        } else if (json_key_is(key, keyLen, "challenge")) {
+            if (info->hasChallenge) return cd_fail(why, whyCap, "duplicate \"challenge\"");
+            if (!json_parse_string(c, challengeOut, challengeCap - 1, &info->challengeLen)) {
+                return cd_fail(why, whyCap, "\"challenge\" must be a fitting string");
+            }
+            info->hasChallenge = true;
+        } else if (json_key_is(key, keyLen, "origin")) {
+            if (info->hasOrigin) return cd_fail(why, whyCap, "duplicate \"origin\"");
+            if (!json_parse_string(c, originOut, originCap - 1, &info->originLen)) {
+                return cd_fail(why, whyCap, "\"origin\" must be a fitting string");
+            }
+            info->hasOrigin = true;
+        } else if (json_key_is(key, keyLen, "crossOrigin")) {
+            if (info->hasCrossOrigin) return cd_fail(why, whyCap, "duplicate \"crossOrigin\"");
+            if ((size_t)(c.end - c.p) >= 4 && memcmp(c.p, "true", 4) == 0) {
+                info->crossOrigin = true;
+                c.p += 4;
+            } else if ((size_t)(c.end - c.p) >= 5 && memcmp(c.p, "false", 5) == 0) {
+                info->crossOrigin = false;
+                c.p += 5;
+            } else {
+                return cd_fail(why, whyCap, "\"crossOrigin\" must be a boolean");
+            }
+            info->hasCrossOrigin = true;
+        } else if (json_key_is(key, keyLen, "topOrigin")) {
+            if (info->hasTopOrigin) return cd_fail(why, whyCap, "duplicate \"topOrigin\"");
+            if (!json_skip_value(c, 1)) return cd_fail(why, whyCap, "malformed \"topOrigin\"");
+            info->hasTopOrigin = true;
+        } else {
+            // Validate and skip unknown fields.
+            if (!json_skip_value(c, 1)) {
+                return cd_fail(why, whyCap, "malformed unknown field value");
+            }
+        }
+
+        json_skip_ws(c);
+        if (c.p >= c.end) return cd_fail(why, whyCap, "unterminated JSON object");
+        if (*c.p == ',') {
+            ++c.p;
+            json_skip_ws(c);
+            if (c.p < c.end && *c.p == '}') return cd_fail(why, whyCap, "trailing comma");
+            continue;
+        }
+        if (*c.p == '}') {
+            ++c.p;
+            break;
+        }
+        return cd_fail(why, whyCap, "expected ',' or '}'");
+    }
+
+    json_skip_ws(c);
+    if (c.p != c.end) return cd_fail(why, whyCap, "trailing data after JSON object");
+    if (!info->hasType || !info->hasChallenge || !info->hasOrigin) {
+        return cd_fail(why, whyCap, "missing type/challenge/origin");
+    }
+    if (info->hasCrossOrigin && info->crossOrigin) {
+        return cd_fail(why, whyCap, "cross-origin ceremony rejected (crossOrigin=true)");
+    }
+    if (info->hasTopOrigin) {
+        return cd_fail(why, whyCap, "cross-origin ceremony rejected (topOrigin present)");
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Email normalization + validation (+ seeding the display name)
 // ---------------------------------------------------------------------------
@@ -296,9 +574,13 @@ static bool parse_authdata_assert(const uint8_t* d, size_t n,
     return true;
 }
 
-// Parse a COSE_Key map, extracting the P-256 x/y coordinates. Enforces
-// kty=EC2(2), alg=ES256(-7), crv=P-256(1).
-static bool parse_cose_key(const uint8_t* d, size_t n, uint8_t x[32], uint8_t y[32]) {
+// Parse a COSE_Key map, extracting x/y coordinates and the credential algorithm. Enforces
+// either ES384 (kty=EC2(2), alg=-35, crv=P-384(2), 48-byte x/y) or ES256 (kty=EC2(2),
+// alg=-7, crv=P-256(1), 32-byte x/y). ES256 values are left-aligned in the 48-byte outputs
+// with the remaining bytes zeroed. Anything else (including mismatched alg/crv/coordinate
+// lengths) is rejected.
+static bool parse_cose_key(const uint8_t* d, size_t n, uint8_t* algOut,
+                           uint8_t x[PASSKEY_PUBKEY_LEN], uint8_t y[PASSKEY_PUBKEY_LEN]) {
     size_t pos = 0;
     uint8_t major;
     uint64_t count;
@@ -307,6 +589,9 @@ static bool parse_cose_key(const uint8_t* d, size_t n, uint8_t x[32], uint8_t y[
 
     bool haveKty = false, haveAlg = false, haveCrv = false, haveX = false, haveY = false;
     int64_t kty = 0, alg = 0, crv = 0;
+    const uint8_t* xv = nullptr;
+    const uint8_t* yv = nullptr;
+    size_t xl = 0, yl = 0;
 
     for (uint64_t i = 0; i < count; ++i) {
         int64_t key;
@@ -326,19 +611,11 @@ static bool parse_cose_key(const uint8_t* d, size_t n, uint8_t x[32], uint8_t y[
             haveCrv = true;
         } else if (key == -2) {
             if (haveX) return false;     // duplicate x
-            const uint8_t* v;
-            size_t vl;
-            if (!cborReadBytes(d, n, &pos, &v, &vl)) return false;
-            if (vl != 32) return false;
-            memcpy(x, v, 32);
+            if (!cborReadBytes(d, n, &pos, &xv, &xl)) return false;
             haveX = true;
         } else if (key == -3) {
             if (haveY) return false;     // duplicate y
-            const uint8_t* v;
-            size_t vl;
-            if (!cborReadBytes(d, n, &pos, &v, &vl)) return false;
-            if (vl != 32) return false;
-            memcpy(y, v, 32);
+            if (!cborReadBytes(d, n, &pos, &yv, &yl)) return false;
             haveY = true;
         } else {
             if (!cborSkip(d, n, &pos, 0)) return false;
@@ -349,7 +626,25 @@ static bool parse_cose_key(const uint8_t* d, size_t n, uint8_t x[32], uint8_t y[
     // The buffer handed here is "everything after the credential ID" in authData; when
     // the ED (extension) flag is set it legitimately carries extension data after the
     // COSE map, so we deliberately do NOT require the map to consume the whole buffer.
-    return (kty == 2 && alg == -7 && crv == 1);
+    if (kty != 2) return false;
+
+    memset(x, 0, PASSKEY_PUBKEY_LEN);
+    memset(y, 0, PASSKEY_PUBKEY_LEN);
+    if (alg == -35 && crv == 2) {
+        if (xl != CRYPTO_P384_COORD_LEN || yl != CRYPTO_P384_COORD_LEN) return false;
+        memcpy(x, xv, CRYPTO_P384_COORD_LEN);
+        memcpy(y, yv, CRYPTO_P384_COORD_LEN);
+        *algOut = PASSKEY_ALG_ES384;
+        return true;
+    }
+    if (alg == -7 && crv == 1) {
+        if (xl != CRYPTO_P256_COORD_LEN || yl != CRYPTO_P256_COORD_LEN) return false;
+        memcpy(x, xv, CRYPTO_P256_COORD_LEN);
+        memcpy(y, yv, CRYPTO_P256_COORD_LEN);
+        *algOut = PASSKEY_ALG_ES256;
+        return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -386,7 +681,7 @@ int webauthn_register_start(const char* email, char* out, size_t outCap, uint32_
         "{\"rp\":{\"name\":\"PoE-Passkey\",\"id\":\"%s\"},"
         "\"user\":{\"id\":\"%.*s\",\"name\":\"%s\",\"displayName\":\"%s\"},"
         "\"challenge\":\"%.*s\","
-        "\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7}],"
+        "\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-35},{\"type\":\"public-key\",\"alg\":-7}],"
         "\"timeout\":60000,\"attestation\":\"none\","
         "\"authenticatorSelection\":{\"residentKey\":\"required\","
         "\"requireResidentKey\":true,\"userVerification\":\"%s\"},"
@@ -475,12 +770,19 @@ bool webauthn_register_finish(const char* body, size_t bodyLen, uint32_t peerIp)
         return false;
     }
 
-    int tl = json_get_str(clientData, cdLen, "type", typeStr, kTypeCap);
-    int chl = json_get_str(clientData, cdLen, "challenge", chB64, kChB64Cap);
-    int ol = json_get_str(clientData, cdLen, "origin", originStr, kOriginCap);
-    if (tl < 0 || chl < 0 || ol < 0) {
-        WA_FAIL("clientDataJSON lacks type / challenge / origin");
+    ClientDataInfo cdi;
+    char cdWhy[96];
+    if (!parse_client_data_json(clientData, (size_t)cdLen,
+                                typeStr, kTypeCap, chB64, kChB64Cap, originStr, kOriginCap,
+                                &cdi, cdWhy, sizeof(cdWhy))) {
+        if (kWebAuthnFailureLog) {
+            Log.printf("[webauthn] %s: clientDataJSON rejected: %s\n", __func__, cdWhy);
+        }
+        return false;
     }
+    const int tl = (int)cdi.typeLen;
+    const int chl = (int)cdi.challengeLen;
+    const int ol = (int)cdi.originLen;
     static const char kTypeCreate[] = "webauthn.create";
     if (tl != (int)(sizeof(kTypeCreate) - 1) ||
         memcmp(typeStr, kTypeCreate, sizeof(kTypeCreate) - 1) != 0) {
@@ -576,22 +878,28 @@ bool webauthn_register_finish(const char* body, size_t bodyLen, uint32_t peerIp)
         return false;
     }
 
-    uint8_t x[32], y[32];
-    if (!parse_cose_key(coseKey, coseKeyLen, x, y)) {
+    uint8_t x[PASSKEY_PUBKEY_LEN], y[PASSKEY_PUBKEY_LEN];
+    uint8_t alg = 0;
+    if (!parse_cose_key(coseKey, coseKeyLen, &alg, x, y)) {
         if (kWebAuthnFailureLog) {
             Log.printf("[webauthn] %s: the COSE public key (%u bytes) is malformed or not "
-                          "ES256/P-256 (kty 2, crv 1)\n", __func__, (unsigned)coseKeyLen);
+                          "ES384/P-384 (kty 2, alg -35, crv 2) or ES256/P-256 (kty 2, alg -7, crv 1)\n",
+                          __func__, (unsigned)coseKeyLen);
         }
         return false;
     }
 
-    // Reject keys that are not valid P-256 points before persisting them. An
-    // off-curve or identity-element key would otherwise make the assertion's
-    // signature forgeable without any private key.
-    if (!crypto_p256_pubkey_valid(x, y)) {
+    // Reject keys that are not valid points on the declared curve before persisting them.
+    // An off-curve or identity-element key would otherwise make the assertion's signature
+    // forgeable without any private key.
+    const bool pointOk = (alg == PASSKEY_ALG_ES384)
+                             ? crypto_p384_pubkey_valid(x, y)
+                             : crypto_p256_pubkey_valid(x, y);
+    if (!pointOk) {
         if (kWebAuthnFailureLog) {
-            Log.printf("[webauthn] %s: the COSE public key is not a valid P-256 point "
-                          "(off-curve or the identity element)\n", __func__);
+            Log.printf("[webauthn] %s: the COSE public key is not a valid %s point "
+                          "(off-curve or the identity element)\n", __func__,
+                          (alg == PASSKEY_ALG_ES384) ? "P-384" : "P-256");
         }
         return false;
     }
@@ -599,10 +907,11 @@ bool webauthn_register_finish(const char* body, size_t bodyLen, uint32_t peerIp)
     StoredCredential sc;
     memset(&sc, 0, sizeof(sc));
     sc.magic = PASSKEY_CRED_MAGIC;
+    sc.alg = alg;
     memcpy(sc.credId, credId, idLen);
     sc.credIdLen = (uint8_t)idLen;
-    memcpy(sc.pubX, x, 32);
-    memcpy(sc.pubY, y, 32);
+    memcpy(sc.pubX, x, PASSKEY_PUBKEY_LEN);
+    memcpy(sc.pubY, y, PASSKEY_PUBKEY_LEN);
     sc.signCount = signCount;
     if (rec.userHandleLen <= USER_HANDLE_LEN) {
         memcpy(sc.userHandle, rec.userHandle, rec.userHandleLen);
@@ -680,12 +989,19 @@ bool webauthn_auth_finish(const char* body, size_t bodyLen, uint32_t srcIp, bool
         return false;
     }
 
-    int tl = json_get_str(clientData, cdLen, "type", typeStr, kTypeCap);
-    int chl = json_get_str(clientData, cdLen, "challenge", chB64, kChB64Cap);
-    int ol = json_get_str(clientData, cdLen, "origin", originStr, kOriginCap);
-    if (tl < 0 || chl < 0 || ol < 0) {
-        WA_FAIL("clientDataJSON lacks type / challenge / origin");
+    ClientDataInfo cdi;
+    char cdWhy[96];
+    if (!parse_client_data_json(clientData, (size_t)cdLen,
+                                typeStr, kTypeCap, chB64, kChB64Cap, originStr, kOriginCap,
+                                &cdi, cdWhy, sizeof(cdWhy))) {
+        if (kWebAuthnFailureLog) {
+            Log.printf("[webauthn] %s: clientDataJSON rejected: %s\n", __func__, cdWhy);
+        }
+        return false;
     }
+    const int tl = (int)cdi.typeLen;
+    const int chl = (int)cdi.challengeLen;
+    const int ol = (int)cdi.originLen;
     static const char kTypeGet[] = "webauthn.get";
     if (tl != (int)(sizeof(kTypeGet) - 1) ||
         memcmp(typeStr, kTypeGet, sizeof(kTypeGet) - 1) != 0) {
@@ -780,24 +1096,36 @@ bool webauthn_auth_finish(const char* body, size_t bodyLen, uint32_t srcIp, bool
     memcpy(signedData, authData, adLen);
     crypto_sha256(clientData, cdLen, signedData + adLen);
 
-    if (!crypto_verify_es256(cred.pubX, cred.pubY, signedData, adLen + 32, sig, sgLen)) {
+    bool sigOk = false;
+    const char* sigAlg = "unknown";
+    if (cred.alg == PASSKEY_ALG_ES384) {
+        sigAlg = "ES384";
+        sigOk = crypto_verify_es384(cred.pubX, cred.pubY, signedData, adLen + 32, sig, sgLen);
+    } else if (cred.alg == PASSKEY_ALG_ES256) {
+        sigAlg = "ES256";
+        sigOk = crypto_verify_es256(cred.pubX, cred.pubY, signedData, adLen + 32, sig, sgLen);
+    } else {
+        WA_FAIL("stored credential has an unknown algorithm (refusing to verify)");
+    }
+    if (!sigOk) {
         if (kWebAuthnFailureLog) {
-            Log.printf("[webauthn] %s: ES256 signature verification failed "
-                          "(sig %d bytes, authData %d bytes)\n", __func__, sgLen, adLen);
+            Log.printf("[webauthn] %s: %s signature verification failed "
+                          "(sig %d bytes, authData %d bytes)\n", __func__, sigAlg, sgLen, adLen);
         }
         return false;
     }
 
-    // Clone detection: signCount must strictly increase (when both non-zero).
-    if (cred.signCount != 0 && signCount != 0 && signCount <= cred.signCount) {
-        if (kWebAuthnFailureLog) {
-            Log.printf("[webauthn] %s: sign counter did not increase (%u <= stored %u)\n",
-                          __func__, (unsigned)signCount, (unsigned)cred.signCount);
+    // Validate and persist the sign counter atomically under the credential mutex.
+    bool cloneDetected = false;
+    if (!cred_accept_counter(credId, idLen, signCount, millis(), &cloneDetected)) {
+        if (cloneDetected) {
+            if (kWebAuthnFailureLog) {
+                Log.printf("[webauthn] %s: signature counter did not strictly increase "
+                              "(received %u; stored counter is positive or equal) - possible "
+                              "cloned authenticator\n", __func__, (unsigned)signCount);
+            }
+            return false;
         }
-        return false;
-    }
-    uint32_t newCounter = (signCount > cred.signCount) ? signCount : cred.signCount;
-    if (!cred_update_counter(credId, idLen, newCounter, millis())) {
         WA_FAIL("could not persist the new sign counter (NVS write failed)");
     }
 

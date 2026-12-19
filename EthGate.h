@@ -18,9 +18,10 @@
 #include <esp_eth_driver.h>
 #include <esp_netif.h>
 
-// Install the filter; only TCP SYNs for `protectedPort` are inspected. Call once,
-// after ETH.begin() and frontdoor_begin(). False = not installed (bad args, or the
-// FrontDoor stores aren't ready - the blocklist fails closed and would drop every frame).
+// Install the filter; only TCP SYNs for `protectedPort` are inspected. Call once after
+// ETH.begin() and frontdoor_begin(). False = not installed (bad args, stores not ready,
+// or input-path update failed). Installation is a single transactional *_info update;
+// the hook fails closed if called without routing state.
 bool eth_gate_begin(esp_eth_handle_t ethHandle, esp_netif_t* netif, uint16_t protectedPort);
 
 // Is the filter installed?

@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
+#include <freertos/semphr.h>
 
 // ---------------------------------------------------------------------------
 // Credentials (NVS via Preferences)
@@ -30,18 +31,94 @@ static const char* NVS_NS = "creds";
 // TLS material, so a full credential store must not crowd it out. store_begin() mounts it.
 static const char* NVS_PART = "nvs_creds";
 
+// Serializes credential store operations across tasks.
+static SemaphoreHandle_t s_credLock = nullptr;
+
+struct CredGuard {
+    bool locked;
+    CredGuard()
+        : locked(s_credLock != nullptr &&
+                 xSemaphoreTake(s_credLock, portMAX_DELAY) == pdTRUE) {}
+    ~CredGuard() {
+        if (locked) xSemaphoreGive(s_credLock);
+    }
+    CredGuard(const CredGuard&) = delete;
+    CredGuard& operator=(const CredGuard&) = delete;
+};
+
 static void cred_key(char* out, size_t cap, uint16_t idx) {
     snprintf(out, cap, "c%u", idx);
 }
 
-// Is an NVS blob safe to use? Nothing is assumed: check the magic, ID length,
+// Legacy record layout written before ES384 support: ES256-only, 32-byte coordinates.
+// Must stay byte-identical to the old StoredCredential, because NVS blobs are raw structs.
+struct StoredCredentialV1 {
+    uint32_t magic;
+    uint8_t  credId[MAX_CRED_ID_LEN];
+    uint8_t  credIdLen;
+    uint8_t  pubX[CRYPTO_P256_COORD_LEN];
+    uint8_t  pubY[CRYPTO_P256_COORD_LEN];
+    uint32_t signCount;
+    uint8_t  userHandle[USER_HANDLE_LEN];
+    uint8_t  userHandleLen;
+    char     email[MAX_EMAIL_LEN];
+    uint32_t createdAtMs;
+    uint32_t lastUsedAtMs;
+};
+static_assert(sizeof(StoredCredentialV1) == 504, "legacy credential record layout changed");
+
+// Is an NVS blob safe to use? Nothing is assumed: check the magic, algorithm, ID length,
 // user-handle length, and that `email` is NUL-terminated (handlers print it with %s).
 static bool cred_blob_valid(const StoredCredential* c) {
     if (c->magic != PASSKEY_CRED_MAGIC) return false;
     if (c->credIdLen == 0) return false;
+    if (c->alg != PASSKEY_ALG_ES256 && c->alg != PASSKEY_ALG_ES384) return false;
     if (c->userHandleLen > USER_HANDLE_LEN) return false;
     if (memchr(c->email, 0, sizeof(c->email)) == nullptr) return false;
     return true;
+}
+
+static bool cred_blob_v1_valid(const StoredCredentialV1* c) {
+    if (c->magic != PASSKEY_CRED_MAGIC_V1) return false;
+    if (c->credIdLen == 0) return false;
+    if (c->userHandleLen > USER_HANDLE_LEN) return false;
+    if (memchr(c->email, 0, sizeof(c->email)) == nullptr) return false;
+    return true;
+}
+
+// Read and decode one slot: the current record format, or a legacy ES256 record upgraded
+// in memory to PASSKEY_ALG_ES256. Returns 0 when the slot is absent/unusable; otherwise
+// the number of bytes the stored blob occupies in NVS.
+static size_t cred_read_blob(const char* key, StoredCredential* out) {
+    union {
+        StoredCredential v2;
+        StoredCredentialV1 v1;
+    } blob;
+    memset(&blob, 0, sizeof(blob));
+    const size_t got = s_nvs.getBytes(key, &blob, sizeof(blob));
+    if (got == sizeof(StoredCredential) && cred_blob_valid(&blob.v2)) {
+        if (out) *out = blob.v2;
+        return got;
+    }
+    if (got == sizeof(StoredCredentialV1) && cred_blob_v1_valid(&blob.v1)) {
+        if (out) {
+            memset(out, 0, sizeof(*out));
+            out->magic = PASSKEY_CRED_MAGIC;
+            memcpy(out->credId, blob.v1.credId, MAX_CRED_ID_LEN);
+            out->credIdLen = blob.v1.credIdLen;
+            out->alg = PASSKEY_ALG_ES256;
+            memcpy(out->pubX, blob.v1.pubX, CRYPTO_P256_COORD_LEN);
+            memcpy(out->pubY, blob.v1.pubY, CRYPTO_P256_COORD_LEN);
+            out->signCount = blob.v1.signCount;
+            memcpy(out->userHandle, blob.v1.userHandle, USER_HANDLE_LEN);
+            out->userHandleLen = blob.v1.userHandleLen;
+            memcpy(out->email, blob.v1.email, MAX_EMAIL_LEN);
+            out->createdAtMs = blob.v1.createdAtMs;
+            out->lastUsedAtMs = blob.v1.lastUsedAtMs;
+        }
+        return got;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -73,6 +150,51 @@ static uint64_t cred_digest(const uint8_t* id, size_t len) {
         h *= 1099511628211ull;           // FNV-1a 64 prime
     }
     return h;
+}
+
+// Credential-ID Bloom filter to reject unknown IDs before the full NVS scan.
+// No false negatives: hits fall through to the normal index/scan lookup.
+static const size_t kIdBloomBits = 4096;
+static const size_t kIdBloomWords = kIdBloomBits / 32;
+static uint32_t s_idBloom[kIdBloomWords];
+static bool s_idBloomReady = false;
+
+static void id_bloom_add(const uint8_t* id, size_t len) {
+    if (!id || len == 0) return;
+    const uint64_t h = cred_digest(id, len);
+    const uint32_t h1 = (uint32_t)h;
+    const uint32_t h2 = (uint32_t)(h >> 32) | 1u;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t bit = (h1 + i * h2) & (uint32_t)(kIdBloomBits - 1);
+        s_idBloom[bit >> 5] |= (1u << (bit & 31));
+    }
+}
+
+static bool id_bloom_maybe(const uint8_t* id, size_t len) {
+    if (!s_idBloomReady) return true;
+    const uint64_t h = cred_digest(id, len);
+    const uint32_t h1 = (uint32_t)h;
+    const uint32_t h2 = (uint32_t)(h >> 32) | 1u;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t bit = (h1 + i * h2) & (uint32_t)(kIdBloomBits - 1);
+        if ((s_idBloom[bit >> 5] & (1u << (bit & 31))) == 0) return false;
+    }
+    return true;
+}
+
+// LOCKED: caller holds s_credLock.
+static void cred_bloom_rebuild_locked() {
+    memset(s_idBloom, 0, sizeof(s_idBloom));
+    s_idBloomReady = false;
+    for (uint16_t i = 0; i < kMaxCredentials; ++i) {
+        char key[16];
+        cred_key(key, sizeof(key), i);
+        StoredCredential tmp;
+        if (cred_read_blob(key, &tmp) != 0) {
+            id_bloom_add(tmp.credId, tmp.credIdLen);
+        }
+    }
+    s_idBloomReady = true;
 }
 
 // LOCKED internally (short, no I/O).
@@ -143,8 +265,7 @@ static void index_rebuild() {
         index_clear(i);
         char key[16];
         cred_key(key, sizeof(key), i);
-        size_t got = s_nvs.getBytes(key, &tmp, sizeof(tmp));
-        if (got == sizeof(tmp) && cred_blob_valid(&tmp)) {
+        if (cred_read_blob(key, &tmp) != 0) {
             index_set(i, tmp.credId, tmp.credIdLen);
         }
     }
@@ -162,8 +283,7 @@ static bool cred_find_slot(const uint8_t* credId, size_t credIdLen,
         char key[16];
         cred_key(key, sizeof(key), (uint16_t)guess);
         StoredCredential tmp;
-        size_t got = s_nvs.getBytes(key, &tmp, sizeof(tmp));
-        if (got == sizeof(tmp) && cred_blob_valid(&tmp) &&
+        if (cred_read_blob(key, &tmp) != 0 &&
             tmp.credIdLen == credIdLen && crypto_const_eq(tmp.credId, credId, credIdLen)) {
             if (out) memcpy(out, &tmp, sizeof(tmp));
             if (idxOut) *idxOut = (uint16_t)guess;
@@ -172,13 +292,13 @@ static bool cred_find_slot(const uint8_t* credId, size_t credIdLen,
         }
         index_clear((uint16_t)guess);
     }
+    if (!id_bloom_maybe(credId, credIdLen)) return false;
 
     StoredCredential tmp;
     for (uint16_t i = 0; i < kMaxCredentials; ++i) {
         char key[16];
         cred_key(key, sizeof(key), i);
-        size_t got = s_nvs.getBytes(key, &tmp, sizeof(tmp));
-        if (got != sizeof(tmp) || !cred_blob_valid(&tmp)) {
+        if (cred_read_blob(key, &tmp) == 0) {
             index_clear(i); // nothing usable here: make sure the index agrees
             continue;
         }
@@ -213,16 +333,58 @@ static void state_key(char* out, size_t cap, uint16_t idx) {
     snprintf(out, cap, "s%u", idx);
 }
 
-// Absent/malformed state reads as the default (enabled, unknown time) - never an error.
-static void state_read(uint16_t slot, CredState* out) {
+// Absence is the valid legacy enabled state; malformed records fail closed.
+typedef enum {
+    CRED_STATE_ABSENT = 0,
+    CRED_STATE_OK,
+    CRED_STATE_MALFORMED,
+} CredStateStatus;
+
+// LOCKED: caller holds s_credLock.
+static CredStateStatus state_read(uint16_t slot, CredState* out) {
     memset(out, 0, sizeof(*out));
     out->magic = PASSKEY_STATE_MAGIC;
     char key[16];
     state_key(key, sizeof(key), slot);
-    CredState tmp;
-    if (s_nvs.getBytes(key, &tmp, sizeof(tmp)) == sizeof(tmp) && tmp.magic == PASSKEY_STATE_MAGIC) {
-        *out = tmp;
+    if (!s_nvs.isKey(key)) {
+        return CRED_STATE_ABSENT;
     }
+    const size_t len = s_nvs.getBytesLength(key);
+    CredState tmp;
+    const size_t got = (len == sizeof(tmp)) ? s_nvs.getBytes(key, &tmp, sizeof(tmp)) : 0;
+    bool malformed = false;
+    const char* reason = nullptr;
+    if (len != sizeof(tmp)) {
+        malformed = true;
+        reason = "wrong size";
+    } else if (got != sizeof(tmp)) {
+        malformed = true;
+        reason = "read failed";
+    } else if (tmp.magic != PASSKEY_STATE_MAGIC) {
+        malformed = true;
+        reason = "wrong magic";
+    } else if ((tmp.flags & (uint8_t)~PASSKEY_STATE_DISABLED) != 0) {
+        malformed = true;
+        reason = "invalid flags";
+    } else if (tmp.reserved[0] || tmp.reserved[1] || tmp.reserved[2]) {
+        malformed = true;
+        reason = "invalid reserved bytes";
+    }
+    if (malformed) {
+        // Log once per slot per boot.
+        static uint32_t loggedBits[kMaxCredentials / 32] = { 0 };
+        const uint32_t word = (uint32_t)slot >> 5;
+        const uint32_t mask = 1u << ((uint32_t)slot & 31);
+        if ((loggedBits[word] & mask) == 0) {
+            loggedBits[word] |= mask;
+            Log.printf("[store] slot %u credential state malformed (%s); authentication "
+                          "fails closed until an administrator re-enables or revokes it\n",
+                          (unsigned)slot, reason ? reason : "invalid record");
+        }
+        return CRED_STATE_MALFORMED;
+    }
+    *out = tmp;
+    return CRED_STATE_OK;
 }
 
 static bool state_write(uint16_t slot, const CredState* st) {
@@ -237,60 +399,182 @@ static bool state_write(uint16_t slot, const CredState* st) {
 static void authz_forget_slot(uint16_t slot);
 static void authz_drop_ip_if_unvouched(uint16_t slot);
 
+static bool cred_id_matches(const StoredCredential& c, const uint8_t* id, size_t len) {
+    return c.credIdLen == len && len > 0 && crypto_const_eq(c.credId, id, len);
+}
+
+// dropAuthorizedIp: true on admin revoke; false for duplicate cleanup/replacement.
+// LOCKED: caller holds s_credLock.
+static bool cred_remove_slot_locked(uint16_t slot, bool dropAuthorizedIp) {
+    char key[16];
+    cred_key(key, sizeof(key), slot);
+    if (!s_nvs.remove(key)) {
+        char probe[16];
+        cred_key(probe, sizeof(probe), slot);
+        StoredCredential tmp;
+        if (cred_read_blob(probe, &tmp) != 0) return false;
+    }
+    char skey[16];
+    state_key(skey, sizeof(skey), slot);
+    s_nvs.remove(skey);
+    index_clear(slot);
+    if (dropAuthorizedIp) {
+        authz_drop_ip_if_unvouched(slot);
+    } else {
+        authz_forget_slot(slot);
+    }
+    return true;
+}
+
+// Disabled wins (OR); keep the newest last-seen date.
+static void cred_merge_state_from_slot(uint16_t slot, bool* anyDisabled, uint32_t* maxSeenUnix) {
+    CredState st;
+    if (state_read(slot, &st) == CRED_STATE_MALFORMED) {
+        *anyDisabled = true;  // fail closed
+        return;
+    }
+    if (st.flags & PASSKEY_STATE_DISABLED) *anyDisabled = true;
+    if (st.lastSeenUnix > *maxSeenUnix) *maxSeenUnix = st.lastSeenUnix;
+}
+
+// Collapse duplicates into the lowest slot, preserving disabled state, max counter and
+// newest timestamps. The canonical record is written before copies are removed.
+static size_t cred_heal_duplicates() {
+    CredGuard guard;
+    if (!guard.locked) return 0;
+
+    size_t removed = 0;
+    for (uint16_t i = 0; i < kMaxCredentials; ++i) {
+        char key[16];
+        cred_key(key, sizeof(key), i);
+        StoredCredential base;
+        if (cred_read_blob(key, &base) == 0) continue;
+
+        uint16_t extras[kMaxCredentials];
+        uint16_t extraCount = 0;
+        bool anyDisabled = false;
+        uint32_t maxSeen = 0;
+        cred_merge_state_from_slot(i, &anyDisabled, &maxSeen);
+        uint32_t maxSign = base.signCount;
+        uint32_t maxLastUsed = base.lastUsedAtMs;
+
+        for (uint16_t j = (uint16_t)(i + 1); j < kMaxCredentials; ++j) {
+            char jkey[16];
+            cred_key(jkey, sizeof(jkey), j);
+            StoredCredential other;
+            if (cred_read_blob(jkey, &other) == 0) continue;
+            if (!cred_id_matches(other, base.credId, base.credIdLen)) continue;
+            if (extraCount < kMaxCredentials) extras[extraCount++] = j;
+            cred_merge_state_from_slot(j, &anyDisabled, &maxSeen);
+            if (other.signCount > maxSign) maxSign = other.signCount;
+            if (other.lastUsedAtMs > maxLastUsed) maxLastUsed = other.lastUsedAtMs;
+        }
+        if (extraCount == 0) continue;
+
+        base.signCount = maxSign;
+        base.lastUsedAtMs = maxLastUsed;
+        if (s_nvs.putBytes(key, &base, sizeof(base)) != sizeof(base)) {
+            Log.printf("[store] duplicate credential repair failed at slot %u (NVS write)\n",
+                       (unsigned)i);
+            continue;
+        }
+        CredState st;
+        state_read(i, &st);
+        st.magic = PASSKEY_STATE_MAGIC;
+        if (anyDisabled) {
+            st.flags |= PASSKEY_STATE_DISABLED;
+        } else {
+            st.flags &= (uint8_t)~PASSKEY_STATE_DISABLED;
+        }
+        if (maxSeen > st.lastSeenUnix) st.lastSeenUnix = maxSeen;
+        state_write(i, &st);
+        index_set(i, base.credId, base.credIdLen);
+
+        for (uint16_t k = 0; k < extraCount; ++k) {
+            if (cred_remove_slot_locked(extras[k], false)) ++removed;
+        }
+    }
+    return removed;
+}
+
 bool cred_store(const StoredCredential* c) {
+    if (!c) return false;
     // credIdLen is a uint8_t, so it cannot exceed the 256-byte array it indexes;
     // only 0 is invalid (see MAX_STORED_CRED_ID_LEN for the caller-side rule).
     if (c->credIdLen == 0) return false;
+    if (c->alg != PASSKEY_ALG_ES256 && c->alg != PASSKEY_ALG_ES384) return false;
     if (memchr(c->email, 0, sizeof(c->email)) == nullptr) return false;
 
-    // The scan starts at slot 0 and stops at the first slot that is free, unusable, or
-    // already holding THIS credential, so storing is idempotent: a re-registration rewrites
-    // the credential in place and can never produce a second copy of the same id.
-    //
-    // The index is deliberately NOT used to pick the slot, only refreshed as the scan walks
-    // past it. For a lookup the index is safe to trust because the blob it names is read
-    // back and compared; but a *miss* could mean "not here" when the credential is in fact
-    // present (it takes only one stale entry), and writing on that basis would duplicate
-    // the credential instead of rewriting it. Registration is a rare, user-initiated
-    // action, so it keeps its original cost - one blob read per slot up to the first free
-    // one under the usual fill-from-slot-0 pattern - and its original semantics exactly.
-    // The hot path the index exists for is authentication, which now reads one blob per
-    // assertion instead of every blob in the store.
+    CredGuard guard;
+    if (!guard.locked) return false;
+
+    // Scan all slots before writing; remember every matching ID and the first free slot.
+    uint16_t matches[kMaxCredentials];
+    uint16_t matchCount = 0;
+    int32_t freeSlot = -1;
+
     for (uint16_t i = 0; i < kMaxCredentials; ++i) {
         char key[16];
         cred_key(key, sizeof(key), i);
         StoredCredential probe;
-        size_t got = s_nvs.getBytes(key, &probe, sizeof(probe));
-
-        bool absent = (got == 0);
-        // Present but unusable (wrong size, bad magic, out-of-range lengths,
-        // non-terminated email): treat the slot as free so the store heals
-        // instead of keeping garbage forever.
-        bool unusable = (got > 0 && (got != sizeof(probe) || !cred_blob_valid(&probe)));
-        bool sameCred = (got == sizeof(probe) && cred_blob_valid(&probe) &&
-                         probe.credIdLen == c->credIdLen &&
-                         crypto_const_eq(probe.credId, c->credId, c->credIdLen));
-
-        if (absent || unusable || sameCred) {
-            bool ok = s_nvs.putBytes(key, c, sizeof(*c)) == sizeof(*c);
-            if (ok) {
-                index_set(i, c->credId, c->credIdLen);
-                if (!sameCred) {
-                    // A NEW occupant of this slot must not inherit the previous one's state
-                    // (its disable flag, its last-used date, or the authorized IP it was
-                    // attributed to), and it has not authenticated yet.
-                    char skey[16];
-                    state_key(skey, sizeof(skey), i);
-                    s_nvs.remove(skey);
-                    index_set_used(i, false);
-                    authz_forget_slot(i);
-                }
-            }
-            return ok;
+        // Absent and present-but-unusable (wrong size, bad magic, out-of-range lengths,
+        // non-terminated email) both read as 0: treat such a slot as free so the store
+        // heals instead of keeping garbage forever. Legacy records are decoded here too.
+        if (cred_read_blob(key, &probe) == 0) {
+            if (freeSlot < 0) freeSlot = (int32_t)i;
+            continue;
         }
         index_set(i, probe.credId, probe.credIdLen); // a real credential: record it
+        if (cred_id_matches(probe, c->credId, c->credIdLen)) {
+            if (matchCount < kMaxCredentials) matches[matchCount++] = i;
+        }
     }
-    return false; // credential store full
+
+    if (matchCount > 0) {
+        const uint16_t canonical = matches[0];
+        bool anyDisabled = false;
+        uint32_t maxSeen = 0;
+        for (uint16_t k = 0; k < matchCount; ++k) {
+            cred_merge_state_from_slot(matches[k], &anyDisabled, &maxSeen);
+        }
+        char key[16];
+        cred_key(key, sizeof(key), canonical);
+        if (s_nvs.putBytes(key, c, sizeof(*c)) != sizeof(*c)) return false;
+        index_set(canonical, c->credId, c->credIdLen);
+
+        CredState st;
+        state_read(canonical, &st);
+        st.magic = PASSKEY_STATE_MAGIC;
+        if (anyDisabled) {
+            st.flags |= PASSKEY_STATE_DISABLED;
+        } else {
+            st.flags &= (uint8_t)~PASSKEY_STATE_DISABLED;
+        }
+        if (maxSeen > st.lastSeenUnix) st.lastSeenUnix = maxSeen;
+        state_write(canonical, &st);
+
+        bool extrasOk = true;
+        for (uint16_t k = 1; k < matchCount; ++k) {
+            if (!cred_remove_slot_locked(matches[k], false)) extrasOk = false;
+        }
+        id_bloom_add(c->credId, c->credIdLen);
+        return extrasOk;
+    }
+
+    if (freeSlot < 0) return false;
+    const uint16_t slot = (uint16_t)freeSlot;
+    char key[16];
+    cred_key(key, sizeof(key), slot);
+    if (s_nvs.putBytes(key, c, sizeof(*c)) != sizeof(*c)) return false;
+    index_set(slot, c->credId, c->credIdLen);
+    id_bloom_add(c->credId, c->credIdLen);
+    // Clear the slot's old state and attribution for its new occupant.
+    char skey[16];
+    state_key(skey, sizeof(skey), slot);
+    s_nvs.remove(skey);
+    index_set_used(slot, false);
+    authz_forget_slot(slot);
+    return true;
 }
 
 bool cred_lookup(const uint8_t* credId, size_t credIdLen, StoredCredential* out) {
@@ -302,14 +586,19 @@ bool cred_lookup(const uint8_t* credId, size_t credIdLen, StoredCredential* out)
 bool cred_lookup_ex(const uint8_t* credId, size_t credIdLen, StoredCredential* out,
                     CredRuntime* rt, uint16_t* slotOut) {
     if (credIdLen == 0 || credIdLen > MAX_STORED_CRED_ID_LEN) return false;
+    CredGuard guard;
+    if (!guard.locked) return false;
     uint16_t idx;
     if (!cred_find_slot(credId, credIdLen, out, &idx, nullptr, 0)) return false;
+    CredState st;
+    const CredStateStatus stateStatus = state_read(idx, &st);
+    if (stateStatus == CRED_STATE_MALFORMED) return false;
     if (slotOut) *slotOut = idx;
     if (rt) {
-        CredState st;
-        state_read(idx, &st);
         rt->usedThisBoot = index_used(idx);
-        rt->disabled = (st.flags & PASSKEY_STATE_DISABLED) != 0;
+        rt->disabled = (stateStatus == CRED_STATE_OK) &&
+                       ((st.flags & PASSKEY_STATE_DISABLED) != 0);
+        rt->stateMalformed = false;
         rt->lastSeenUnix = st.lastSeenUnix;
     }
     return true;
@@ -317,57 +606,134 @@ bool cred_lookup_ex(const uint8_t* credId, size_t credIdLen, StoredCredential* o
 
 bool cred_set_disabled(const uint8_t* credId, size_t credIdLen, bool disabled) {
     if (credIdLen == 0 || credIdLen > MAX_STORED_CRED_ID_LEN) return false;
-    uint16_t idx;
-    if (!cred_find_slot(credId, credIdLen, nullptr, &idx, nullptr, 0)) return false;
+    CredGuard guard;
+    if (!guard.locked) return false;
 
-    CredState st;
-    state_read(idx, &st);   // keeps any last-used date
-    if (disabled) {
-        st.flags |= PASSKEY_STATE_DISABLED;
-    } else {
-        st.flags &= (uint8_t)~PASSKEY_STATE_DISABLED;
-    }
-    st.magic = PASSKEY_STATE_MAGIC;
-    const bool ok = state_write(idx, &st);
-    // Disabling: drop the attribution (and the address if no other enabled key vouches).
-    if (ok && disabled) authz_drop_ip_if_unvouched(idx);
-    return ok;
-}
-
-bool cred_update_counter(const uint8_t* credId, size_t credIdLen,
-                         uint32_t newSignCount, uint32_t lastUsedAtMs) {
-    StoredCredential tmp;
-    char key[16];
-    uint16_t idx;
-    if (!cred_find_slot(credId, credIdLen, &tmp, &idx, key, sizeof(key))) return false;
-    tmp.signCount = newSignCount;
-    tmp.lastUsedAtMs = lastUsedAtMs;
-    const bool ok = s_nvs.putBytes(key, &tmp, sizeof(tmp)) == sizeof(tmp);
-    // Only if the record made it to flash mark it "used this boot".
-    if (ok) {
-        index_set_used(idx, true);
-        // Date the use (when the clock is known); leave an existing date alone otherwise.
-        uint32_t unixNow;
-        if (clock_now(&unixNow)) {
-            CredState st;
-            state_read(idx, &st);
-            st.magic = PASSKEY_STATE_MAGIC;
-            st.lastSeenUnix = unixNow;
-            state_write(idx, &st);
+    // Apply to every matching slot; duplicate copies must not stay enabled.
+    bool found = false;
+    bool allOk = true;
+    for (uint16_t slot = 0; slot < kMaxCredentials; ++slot) {
+        char key[16];
+        cred_key(key, sizeof(key), slot);
+        StoredCredential tmp;
+        if (cred_read_blob(key, &tmp) == 0 ||
+            !cred_id_matches(tmp, credId, credIdLen)) {
+            continue;
+        }
+        found = true;
+        CredState st;
+        const CredStateStatus stateStatus = state_read(slot, &st);
+        if (stateStatus == CRED_STATE_MALFORMED) {
+            // Explicit admin action repairs malformed state.
+            memset(&st, 0, sizeof(st));
+            Log.printf("[store] slot %u: repairing malformed credential state via admin %s\n",
+                          (unsigned)slot, disabled ? "disable" : "enable");
+        }
+        if (disabled) {
+            st.flags |= PASSKEY_STATE_DISABLED;
+        } else {
+            st.flags &= (uint8_t)~PASSKEY_STATE_DISABLED;
+        }
+        st.magic = PASSKEY_STATE_MAGIC;
+        st.reserved[0] = st.reserved[1] = st.reserved[2] = 0;
+        const bool ok = state_write(slot, &st);
+        if (!ok) {
+            allOk = false;
+        } else if (disabled) {
+            // Drop this key's attribution (and IP if unvouched).
+            authz_drop_ip_if_unvouched(slot);
         }
     }
-    return ok;
+    return found && allOk;
+}
+
+bool cred_accept_counter(const uint8_t* credId, size_t credIdLen,
+                         uint32_t receivedSignCount, uint32_t lastUsedAtMs,
+                         bool* cloneDetected) {
+    if (cloneDetected) *cloneDetected = false;
+    if (credIdLen == 0 || credIdLen > MAX_STORED_CRED_ID_LEN) return false;
+    CredGuard guard;
+    if (!guard.locked) return false;
+
+    // Decide under the mutex against the highest persisted counter.
+    uint16_t matches[kMaxCredentials];
+    uint16_t matchCount = 0;
+    uint32_t maxStored = 0;
+    bool stateMalformed = false;
+    for (uint16_t slot = 0; slot < kMaxCredentials; ++slot) {
+        char key[16];
+        cred_key(key, sizeof(key), slot);
+        StoredCredential tmp;
+        if (cred_read_blob(key, &tmp) == 0 ||
+            !cred_id_matches(tmp, credId, credIdLen)) {
+            continue;
+        }
+        if (matchCount < kMaxCredentials) matches[matchCount++] = slot;
+        if (tmp.signCount > maxStored) maxStored = tmp.signCount;
+        CredState st;
+        if (state_read(slot, &st) == CRED_STATE_MALFORMED) stateMalformed = true;
+    }
+    if (matchCount == 0) return false;
+    // Never write over malformed state.
+    if (stateMalformed) return false;
+
+    // Reject rollback/equality whenever either counter is nonzero; 0->0 stays valid.
+    const bool counterInUse = (maxStored != 0 || receivedSignCount != 0);
+    if (counterInUse && receivedSignCount <= maxStored) {
+        if (cloneDetected) *cloneDetected = true;
+        return false;
+    }
+    const uint32_t newCounter = (receivedSignCount > maxStored) ? receivedSignCount : maxStored;
+
+    // Persist to every matching copy only after acceptance.
+    uint32_t unixNow = 0;
+    const bool haveTime = clock_now(&unixNow);
+    bool allOk = true;
+    for (uint16_t k = 0; k < matchCount; ++k) {
+        const uint16_t slot = matches[k];
+        char key[16];
+        cred_key(key, sizeof(key), slot);
+        StoredCredential tmp;
+        if (cred_read_blob(key, &tmp) == 0 ||
+            !cred_id_matches(tmp, credId, credIdLen)) {
+            allOk = false;
+            continue;
+        }
+        tmp.signCount = newCounter;
+        tmp.lastUsedAtMs = lastUsedAtMs;
+        const bool ok = s_nvs.putBytes(key, &tmp, sizeof(tmp)) == sizeof(tmp);
+        if (!ok) {
+            allOk = false;
+            continue;
+        }
+        // Mark boot-use only after the NVS write succeeds.
+        index_set_used(slot, true);
+        // Date the use (when the clock is known); leave an existing date alone otherwise.
+        if (haveTime) {
+            CredState st;
+            if (state_read(slot, &st) == CRED_STATE_MALFORMED) {
+                allOk = false;
+                continue;
+            }
+            st.magic = PASSKEY_STATE_MAGIC;
+            st.lastSeenUnix = unixNow;
+            if (state_write(slot, &st) != true) allOk = false;
+        }
+    }
+    return allOk;
 }
 
 size_t cred_foreach(cred_sink_t sink, void* ctx) {
+    CredGuard guard;
+    if (!guard.locked) return 0;
     size_t n = 0;
     StoredCredential tmp;
     // Read every slot (not the index), so the listing is complete even if the index is empty.
+    // NOTE: sinks must not call other cred_* functions (mutex is held).
     for (uint16_t i = 0; i < kMaxCredentials; ++i) {
         char key[16];
         cred_key(key, sizeof(key), i);
-        size_t got = s_nvs.getBytes(key, &tmp, sizeof(tmp));
-        if (got != sizeof(tmp) || !cred_blob_valid(&tmp)) {
+        if (cred_read_blob(key, &tmp) == 0) {
             index_clear(i);
             continue;
         }
@@ -375,11 +741,14 @@ size_t cred_foreach(cred_sink_t sink, void* ctx) {
         ++n;
         if (sink) {
             CredState st;
-            state_read(i, &st);
+            const CredStateStatus stateStatus = state_read(i, &st);
             CredRuntime rt;
             rt.usedThisBoot = index_used(i);
-            rt.disabled = (st.flags & PASSKEY_STATE_DISABLED) != 0;
-            rt.lastSeenUnix = st.lastSeenUnix;
+            rt.stateMalformed = (stateStatus == CRED_STATE_MALFORMED);
+            rt.disabled = rt.stateMalformed ||
+                          ((stateStatus == CRED_STATE_OK) &&
+                           ((st.flags & PASSKEY_STATE_DISABLED) != 0));
+            rt.lastSeenUnix = (stateStatus == CRED_STATE_MALFORMED) ? 0 : st.lastSeenUnix;
             if (!sink(&tmp, &rt, ctx)) break; // early stop (e.g. the client hung up)
         }
     }
@@ -393,11 +762,12 @@ size_t cred_count() {
 // Resolve a slot to the person behind it (one NVS read, no enumeration).
 bool cred_email_at(uint16_t slot, char* out, size_t cap) {
     if (!out || cap == 0 || slot >= kMaxCredentials) return false;
+    CredGuard guard;
+    if (!guard.locked) return false;
     char key[16];
     cred_key(key, sizeof(key), slot);
     StoredCredential tmp;
-    const size_t got = s_nvs.getBytes(key, &tmp, sizeof(tmp));
-    if (got != sizeof(tmp) || !cred_blob_valid(&tmp)) return false;
+    if (cred_read_blob(key, &tmp) == 0) return false;
     strncpy(out, tmp.email, cap - 1);
     out[cap - 1] = 0;
     return true;
@@ -405,19 +775,26 @@ bool cred_email_at(uint16_t slot, char* out, size_t cap) {
 
 bool cred_delete(const uint8_t* credId, size_t credIdLen) {
     if (credIdLen == 0 || credIdLen > MAX_STORED_CRED_ID_LEN) return false;
-    char key[16];
-    uint16_t idx;
-    if (!cred_find_slot(credId, credIdLen, nullptr, &idx, key, sizeof(key))) return false;
-    bool ok = s_nvs.remove(key);
-    if (ok) {
-        // State dies with the credential (a reused slot must not inherit it).
-        char skey[16];
-        state_key(skey, sizeof(skey), idx);
-        s_nvs.remove(skey);
-        index_clear(idx);
-        authz_drop_ip_if_unvouched(idx);
+    CredGuard guard;
+    if (!guard.locked) return false;
+
+    // Sweep every slot holding this ID so duplicate copies cannot survive revocation.
+    bool found = false;
+    bool allOk = true;
+    for (uint16_t slot = 0; slot < kMaxCredentials; ++slot) {
+        char key[16];
+        cred_key(key, sizeof(key), slot);
+        StoredCredential tmp;
+        if (cred_read_blob(key, &tmp) == 0 ||
+            !cred_id_matches(tmp, credId, credIdLen)) {
+            continue;
+        }
+        found = true;
+        if (!cred_remove_slot_locked(slot, true)) allOk = false;
     }
-    return ok;
+    // Bloom bits cannot be cleared individually.
+    if (found) cred_bloom_rebuild_locked();
+    return found && allOk;
 }
 
 // ---------------------------------------------------------------------------
@@ -665,8 +1042,11 @@ static bool authz_other_enabled_user_behind(uint32_t ip, uint16_t exceptSlot) {
         portEXIT_CRITICAL(&s_authzLock);
         if (!attributed) continue;
         CredState st;
-        state_read(s, &st);
-        if ((st.flags & PASSKEY_STATE_DISABLED) == 0) return true; // still vouched for
+        const CredStateStatus stateStatus = state_read(s, &st);
+        if (stateStatus != CRED_STATE_MALFORMED &&
+            (st.flags & PASSKEY_STATE_DISABLED) == 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -746,6 +1126,13 @@ void store_begin() {
     // reboot no address is authorized, therefore no key is behind one.
     memset(s_credAuthzIp, 0, sizeof(s_credAuthzIp));
 
+    if (!s_credLock) {
+        s_credLock = xSemaphoreCreateMutex();
+    }
+    if (!s_credLock) {
+        Log.println("[store] FATAL: could not create the credential mutex; credential changes/lookup are disabled");
+    }
+
     // Mount the credential partition; recover the two "needs formatting" errors, and name the
     // failure (otherwise it's invisible until an enrollment fails).
     esp_err_t err = nvs_flash_init_partition(NVS_PART);
@@ -769,6 +1156,16 @@ void store_begin() {
         Log.printf("[store] credentials live on NVS partition %s (%u KB)\n",
                       NVS_PART, part ? (unsigned)(part->size / 1024) : 0);
     }
+
+    // Collapse legacy duplicates before building the index.
+    {
+        const size_t collapsed = cred_heal_duplicates();
+        if (collapsed > 0) {
+            Log.printf("[store] collapsed %u duplicate credential record(s)\n",
+                          (unsigned)collapsed);
+        }
+    }
+    cred_bloom_rebuild_locked();
 
     // The index is an accelerator: if it can't be allocated, lookups fall back to scanning.
     const size_t indexBytes = (size_t)kMaxCredentials * sizeof(CredIndexEntry);

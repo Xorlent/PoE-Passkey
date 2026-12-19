@@ -16,6 +16,7 @@
 #include <ETH.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <esp_https_server.h>
 #include <lwip/sockets.h>
 #include <string.h>
@@ -52,47 +53,103 @@ static uint32_t req_client_ip(httpd_req_t* req) {
     return frontdoor_peer_ipv4(httpd_req_to_sockfd(req));
 }
 
-// Read the whole body into `buf` (NUL-terminated). Returns length, or -1 on error.
-// content_len is hostile input; the size test is wrap-proof and every read is bounded.
-static int read_body(httpd_req_t* req, char* buf, size_t cap) {
-    size_t total = req->content_len;
-    if (cap == 0 || total >= cap) {
-        return -1;
-    }
-    size_t got = 0;
-    while (got < total) {
-        // Never ask the stack for more than the buffer can still hold, whatever
-        // the header claimed.
-        size_t want = total - got;
-        if (want > cap - 1 - got) {
-            want = cap - 1 - got;
-        }
-        if (want == 0) {
-            return -1; // body longer than the buffer: refuse it
-        }
-        int r = httpd_req_recv(req, buf + got, want);
-        if (r <= 0) {
-            return -1;
-        }
-        got += (size_t)r;
-    }
-    buf[got] = 0;
-    return (int)got;
-}
-
-// Send a fixed JSON object with an HTTP status code.
+// Send an error JSON response and return ESP_FAIL to drop the session without body purge.
 static esp_err_t send_json_status(httpd_req_t* req, const char* status, const char* body) {
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, body);
-    return ESP_OK;
+    return ESP_FAIL;
 }
 
-// Send a JSON success/error response.
+// Send a JSON success response (body already consumed; keep-alive stays usable).
 static esp_err_t send_json(httpd_req_t* req, const char* body) {
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, body);
-    return ESP_OK;
+    return httpd_resp_sendstr(req, body);
+}
+
+// Reject a non-zero Content-Length on a zero-body route before doing work.
+static esp_err_t require_no_body(httpd_req_t* req) {
+    if (req->content_len == 0) {
+        return ESP_OK;
+    }
+    return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}");
+}
+
+// Return codes for read_body_bounded(). Plain uint8_t (not a custom enum) so the Arduino
+// sketch preprocessor can safely place the generated function prototype above this point.
+static const uint8_t BODY_OK        = 0;
+static const uint8_t BODY_TOO_LARGE = 1;
+static const uint8_t BODY_TIMEOUT   = 2;
+static const uint8_t BODY_IO_ERROR  = 3;
+
+// Read the declared body within an absolute deadline and arm the connection watchdog.
+static uint8_t read_body_bounded(httpd_req_t* req, char* buf, size_t cap, size_t* outLen) {
+    if (outLen) *outLen = 0;
+    if (!req || !buf || cap == 0) return BODY_IO_ERROR;
+    const size_t total = (size_t)req->content_len;
+    if (total >= cap) return BODY_TOO_LARGE;
+    if (total == 0) {
+        buf[0] = 0;
+        return BODY_OK;
+    }
+
+    const int64_t deadlineUs = esp_timer_get_time() + (int64_t)kHttpBodyReadTimeoutMs * 1000;
+    const int sockfd = httpd_req_to_sockfd(req);
+    frontdoor_conn_body_deadline(sockfd, deadlineUs);
+
+    uint8_t res = BODY_OK;
+    size_t got = 0;
+    while (got < total) {
+        if (esp_timer_get_time() >= deadlineUs) {
+            res = BODY_TIMEOUT;
+            break;
+        }
+        size_t want = total - got;
+        if (want > cap - 1 - got) {
+            res = BODY_TOO_LARGE;
+            break;
+        }
+        const int r = httpd_req_recv(req, buf + got, want);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            res = BODY_TIMEOUT;
+            break;
+        }
+        if (r == 0) {
+            res = BODY_IO_ERROR;
+            break;
+        }
+        if (r < 0) {
+            // HTTPS recv can return raw mbedTLS errors on the 1 s socket timeout.
+            res = BODY_TIMEOUT;
+            break;
+        }
+        got += (size_t)r;
+    }
+    if (res == BODY_OK && esp_timer_get_time() > deadlineUs) {
+        res = BODY_TIMEOUT;
+    }
+    frontdoor_conn_body_done(sockfd);
+    if (res != BODY_OK) return res;
+    buf[got] = 0;
+    if (outLen) *outLen = got;
+    return BODY_OK;
+}
+
+// Bounded body reader for JSON handlers; on error sends the response and returns ESP_FAIL.
+static esp_err_t read_body_or_reply(httpd_req_t* req, char* buf, size_t cap, int* outLen) {
+    size_t n = 0;
+    switch (read_body_bounded(req, buf, cap, &n)) {
+        case BODY_OK:
+            if (outLen) *outLen = (int)n;
+            return ESP_OK;
+        case BODY_TOO_LARGE:
+            return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}");
+        case BODY_TIMEOUT:
+            return send_json_status(req, "408 Request Timeout", "{\"error\":\"timeout\"}");
+        default:
+            return ESP_FAIL;                     // socket already dead/closed: just tear down
+    }
 }
 
 // JSON-encode `src` into `dst` (cap bytes, incl. NUL). Escapes `"`, `\` and control
@@ -378,6 +435,10 @@ static esp_err_t admin_denied(httpd_req_t* req, const char* what) {
 // (when kBlockScanners), then answer 404. Mirrors admin_denied()'s allowlist guard.
 static esp_err_t handler_not_found(httpd_req_t* req, httpd_err_code_t error) {
     (void)error;
+    // Never leave an unexpected body for httpd's unread-body purge on an unknown route.
+    if (req->content_len != 0) {
+        return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}");
+    }
     const uint32_t peer = req_client_ip(req);
     if (kBlockScanners && peer != 0 &&
         !acl_is_admin(peer) &&
@@ -478,6 +539,10 @@ static esp_err_t handler_root(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     const uint32_t peer = req_client_ip(req);
     // No admin flag is computed here: nothing in this page depends on the caller being
@@ -504,10 +569,13 @@ static esp_err_t handler_favicon(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     httpd_resp_set_type(req, "text/plain");
-    httpd_resp_send(req, nullptr, 0); // 200 OK, Content-Length: 0
-    return ESP_OK;
+    return httpd_resp_send(req, nullptr, 0); // 200 OK, Content-Length: 0
 }
 
 // GET /admin - the admin console (enrollment + revocation). Its own route so a non-admin
@@ -517,6 +585,11 @@ static esp_err_t handler_admin_page(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     const uint32_t peer = req_client_ip(req);
     if (!acl_is_admin(peer)) {
@@ -538,6 +611,10 @@ static esp_err_t handler_whoami(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     char ipBuf[16];
     ipv4_to_string(req_client_ip(req), ipBuf, sizeof(ipBuf));
@@ -547,8 +624,7 @@ static esp_err_t handler_whoami(httpd_req_t* req) {
     // Polled by the page to notice that the caller's address changed; a cached
     // copy would hide exactly that.
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    httpd_resp_sendstr(req, buf);
-    return ESP_OK;
+    return httpd_resp_sendstr(req, buf);
 }
 
 // Extract a string field from a JSON object (no escape handling; fits the
@@ -614,10 +690,11 @@ static esp_err_t handler_register_start(httpd_req_t* req) {
     char email[MAX_EMAIL_LEN];
     char out[1024];
 
-    int bl = read_body(req, body, kMaxBodySize + 1);
-    if (bl < 0) {
+    int bl = 0;
+    const esp_err_t bodyErr = read_body_or_reply(req, body, kMaxBodySize + 1, &bl);
+    if (bodyErr != ESP_OK) {
         free(body);
-        return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}");
+        return bodyErr;     // response already sent; connection closes, no further work
     }
 
     int el = extract_field(body, (size_t)bl, "email", email, sizeof(email));
@@ -675,10 +752,11 @@ static esp_err_t handler_register_finish(httpd_req_t* req) {
     char* body = (char*)malloc(kMaxBodySize + 1);
     if (!body) return send_json_status(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
 
-    int bl = read_body(req, body, kMaxBodySize + 1);
-    if (bl < 0) {
+    int bl = 0;
+    const esp_err_t bodyErr = read_body_or_reply(req, body, kMaxBodySize + 1, &bl);
+    if (bodyErr != ESP_OK) {
         free(body);
-        return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}");
+        return bodyErr;     // response already sent; connection closes, no further work
     }
 
     if (!webauthn_register_finish(body, (size_t)bl, req_client_ip(req))) {
@@ -697,6 +775,10 @@ static esp_err_t handler_auth_start(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     char out[1024];
     // The caller's address goes in so the session store can cap how many in-flight
@@ -721,10 +803,11 @@ static esp_err_t handler_auth_finish(httpd_req_t* req) {
     char* body = (char*)malloc(kMaxBodySize + 1);
     if (!body) return send_json_status(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
 
-    int bl = read_body(req, body, kMaxBodySize + 1);
-    if (bl < 0) {
+    int bl = 0;
+    const esp_err_t bodyErr = read_body_or_reply(req, body, kMaxBodySize + 1, &bl);
+    if (bodyErr != ESP_OK) {
         free(body);
-        return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}");
+        return bodyErr;     // response already sent; connection closes, no further work
     }
 
     bool storeFull = false;
@@ -760,6 +843,10 @@ static esp_err_t handler_auth_cancel(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     frontdoor_record_failure(req_client_ip(req));
     return send_json(req, "{\"ok\":true}");
@@ -772,6 +859,10 @@ static esp_err_t handler_authorized_ips(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     const uint32_t peer = req_client_ip(req);
     char ipBuf[16];
@@ -842,10 +933,10 @@ static esp_err_t handler_authorized_ips(httpd_req_t* req) {
     }
 
     httpd_resp_set_type(req, "text/plain");
-    httpd_resp_sendstr(req, buf);
+    esp_err_t rc = httpd_resp_sendstr(req, buf);
     free(buf);
     free(ips);
-    return ESP_OK;
+    return rc;
 }
 
 ////////---------------------------------------        Admin revocation handlers        ---------------------------------------////////
@@ -875,12 +966,16 @@ static bool stream_credential(const StoredCredential* c, const CredRuntime* rt, 
         snprintf(usedFlag, sizeof(usedFlag), ",\"usedThisBoot\":%s", rt->usedThisBoot ? "true" : "false");
     }
 
+    const char* algName = (c->alg == PASSKEY_ALG_ES384) ? "ES384"
+                        : (c->alg == PASSKEY_ALG_ES256) ? "ES256" : "unknown";
     int n = snprintf(item, sizeof(item),
-                     "%s{\"id\":\"%.*s\",\"email\":\"%s\",\"lastUsedMs\":%lu%s,"
-                     "\"disabled\":%s,\"lastSeenUnix\":%lu}",
-                     st->first ? "" : ",", (int)il, idB64, c->email,
+                     "%s{\"id\":\"%.*s\",\"email\":\"%s\",\"alg\":\"%s\",\"lastUsedMs\":%lu%s,"
+                     "\"disabled\":%s,\"stateError\":%s,\"lastSeenUnix\":%lu}",
+                     st->first ? "" : ",", (int)il, idB64, c->email, algName,
                      (unsigned long)c->lastUsedAtMs, usedFlag,
-                     rt->disabled ? "true" : "false", (unsigned long)rt->lastSeenUnix);
+                     rt->disabled ? "true" : "false",
+                     rt->stateMalformed ? "true" : "false",
+                     (unsigned long)rt->lastSeenUnix);
     if (n <= 0 || (size_t)n >= sizeof(item)) { st->failed = true; return false; }
     st->first = false;
 
@@ -896,6 +991,11 @@ static esp_err_t handler_admin_credentials(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     if (!acl_is_admin(req_client_ip(req))) {
         return admin_denied(req, "GET /admin/credentials");
@@ -928,6 +1028,11 @@ static esp_err_t handler_admin_logs(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     if (!acl_is_admin(req_client_ip(req))) {
         return admin_denied(req, "GET /admin/logs");
@@ -978,6 +1083,11 @@ static esp_err_t handler_admin_acl(httpd_req_t* req) {
     }
     log_request(req);
 
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
+
     if (!acl_is_admin(req_client_ip(req))) {
         return admin_denied(req, "GET /admin/acl");
     }
@@ -1004,8 +1114,7 @@ static esp_err_t handler_admin_acl(httpd_req_t* req) {
     snprintf(body + o, sizeof(body) - o, "]}");
 
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, body);
-    return ESP_OK;
+    return httpd_resp_sendstr(req, body);
 }
 
 // Parse an editing body { "list":"admin"|"consumer", "ip":"a.b.c.d" }. Returns nullptr
@@ -1046,10 +1155,11 @@ static esp_err_t handler_admin_acl_add(httpd_req_t* req) {
 
     char* body = (char*)malloc(kMaxBodySize + 1);
     if (!body) return send_json_status(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
-    int bl = read_body(req, body, kMaxBodySize + 1);
-    if (bl < 0) {
+    int bl = 0;
+    const esp_err_t bodyErr = read_body_or_reply(req, body, kMaxBodySize + 1, &bl);
+    if (bodyErr != ESP_OK) {
         free(body);
-        return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}");
+        return bodyErr;     // response already sent; connection closes, no further work
     }
 
     acl_list_t list;
@@ -1093,10 +1203,11 @@ static esp_err_t handler_admin_acl_remove(httpd_req_t* req) {
 
     char* body = (char*)malloc(kMaxBodySize + 1);
     if (!body) return send_json_status(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
-    int bl = read_body(req, body, kMaxBodySize + 1);
-    if (bl < 0) {
+    int bl = 0;
+    const esp_err_t bodyErr = read_body_or_reply(req, body, kMaxBodySize + 1, &bl);
+    if (bodyErr != ESP_OK) {
         free(body);
-        return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}");
+        return bodyErr;     // response already sent; connection closes, no further work
     }
 
     acl_list_t list;
@@ -1136,8 +1247,9 @@ static esp_err_t handler_admin_revoke_credential(httpd_req_t* req) {
     char* body = (char*)malloc(kMaxBodySize + 1);
     if (!body) return send_json_status(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
 
-    int bl = read_body(req, body, kMaxBodySize + 1);
-    if (bl < 0) { free(body); return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}"); }
+    int bl = 0;
+    const esp_err_t bodyErr = read_body_or_reply(req, body, kMaxBodySize + 1, &bl);
+    if (bodyErr != ESP_OK) { free(body); return bodyErr; }
 
     char idB64[MAX_CRED_ID_LEN * 2 + 4];
     int il = extract_field(body, (size_t)bl, "id", idB64, sizeof(idB64));
@@ -1169,8 +1281,9 @@ static esp_err_t handler_admin_set_credential_disabled(httpd_req_t* req) {
     char* body = (char*)malloc(kMaxBodySize + 1);
     if (!body) return send_json_status(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
 
-    int bl = read_body(req, body, kMaxBodySize + 1);
-    if (bl < 0) { free(body); return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}"); }
+    int bl = 0;
+    const esp_err_t bodyErr = read_body_or_reply(req, body, kMaxBodySize + 1, &bl);
+    if (bodyErr != ESP_OK) { free(body); return bodyErr; }
 
     char idB64[MAX_CRED_ID_LEN * 2 + 4];
     int il = extract_field(body, (size_t)bl, "id", idB64, sizeof(idB64));
@@ -1203,6 +1316,11 @@ static esp_err_t handler_admin_authorized_ips(httpd_req_t* req) {
         return ESP_FAIL; // rejection response already sent; drop the connection
     }
     log_request(req);
+
+    {
+        esp_err_t bodyErr = require_no_body(req);
+        if (bodyErr != ESP_OK) return bodyErr;
+    }
 
     if (!acl_is_admin(req_client_ip(req))) {
         return admin_denied(req, "GET /admin/authorized-ips");
@@ -1285,8 +1403,9 @@ static esp_err_t handler_admin_revoke_ip(httpd_req_t* req) {
     char* body = (char*)malloc(kMaxBodySize + 1);
     if (!body) return send_json_status(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
 
-    int bl = read_body(req, body, kMaxBodySize + 1);
-    if (bl < 0) { free(body); return send_json_status(req, "413 Payload Too Large", "{\"error\":\"payload\"}"); }
+    int bl = 0;
+    const esp_err_t bodyErr = read_body_or_reply(req, body, kMaxBodySize + 1, &bl);
+    if (bodyErr != ESP_OK) { free(body); return bodyErr; }
 
     char ipStr[64];
     int sl = extract_field(body, (size_t)bl, "ip", ipStr, sizeof(ipStr));
@@ -1414,9 +1533,13 @@ static void print_tls_material(const char* certPem, size_t certLen, size_t keyLe
 }
 
 // The only TLS source is the NVS store (filled by the console's `import`). False when either
-// half is missing; the caller halts into the console.
+// half is missing, or when the stored material fails the TLS key policy (leaf + key P-384;
+// CA certificates RSA >= 2048-bit or ECDSA P-384/P-521, no P-256 CA); the caller halts into
+// the console. On a policy failure `why` receives a human-readable reason.
 static bool resolve_tls(const uint8_t** cert, size_t* certLen,
-                        const uint8_t** key, size_t* keyLen) {
+                        const uint8_t** key, size_t* keyLen,
+                        char* why, size_t whyCap) {
+    if (why && whyCap) why[0] = 0;
     size_t cl = 0, kl = 0;
     const char* c = certstore_cert(&cl);
     const char* k = certstore_key(&kl);
@@ -1425,6 +1548,19 @@ static bool resolve_tls(const uint8_t** cert, size_t* certLen,
     }
     *cert = (const uint8_t*)c; *certLen = cl;
     *key  = (const uint8_t*)k; *keyLen  = kl;
+
+    {
+        char reason[256];
+        if (!certstore_validate_tls_policy(c, cl, k, kl, reason, sizeof(reason))) {
+            Log.printf("[tls] TLS material rejected: %s\n", reason);
+            if (why && whyCap) {
+                snprintf(why, whyCap,
+                         "Stored TLS material refused: %s. Re-import a P-384 leaf/key with an "
+                         "allowed CA chain.", reason);
+            }
+            return false;
+        }
+    }
 
     const bool certSealed = (certstore_cert_material() == CERT_MATERIAL_SEALED);
     const bool keySealed  = (certstore_key_material()  == CERT_MATERIAL_SEALED);
@@ -1535,8 +1671,8 @@ void setup() {
         }
     }
 
-    // Crypto self-test: prove the P-256 point validation (S2) and the ES256 verify
-    // path work before anything depends on them. Pass/fail only.
+    // Crypto self-test: prove the P-256/P-384 point validation and the ES256/ES384 verify
+    // paths work before anything depends on them. Pass/fail only.
     run_selftest();
 
     // Ethernet bring-up (Unit-PoE-P4).
@@ -1553,8 +1689,11 @@ void setup() {
     // Start NTP client
     clock_begin();
 
-    // Pre-payload gate stores (throttle ring + PSRAM blocklist).
+    // Pre-payload gate stores (throttle ring + PSRAM blocklist) and connection watchdog.
     frontdoor_begin();
+    if (!frontdoor_watchdog_ready()) {
+        halt_with_console("Connection watchdog could not start (out of memory?).");
+    }
 
     // Persistent + ephemeral stores (credentials in NVS, sessions + IPs in RAM).
     store_begin();
@@ -1569,13 +1708,16 @@ void setup() {
     size_t certLen;
     const uint8_t* keyPem;
     size_t keyLen;
-    if (!resolve_tls(&certPem, &certLen, &keyPem, &keyLen)) {
+    char tlsWhy[320] = {0};
+    if (!resolve_tls(&certPem, &certLen, &keyPem, &keyLen, tlsWhy, sizeof(tlsWhy))) {
         const bool unreadable = (certstore_cert_material() == CERT_MATERIAL_UNREADABLE) ||
                                 (certstore_key_material() == CERT_MATERIAL_UNREADABLE);
         const bool haveCert = certstore_has_cert();
         const bool haveKey  = certstore_has_key();
         const char* msg;
-        if (unreadable) {
+        if (tlsWhy[0]) {
+            msg = tlsWhy;
+        } else if (unreadable) {
             msg = "TLS material is sealed but could not be decrypted (eFuse wrapping "
                   "key missing or wrong slot).";
         } else if (!haveCert && !haveKey) {
@@ -1608,6 +1750,7 @@ void setup() {
     // close_fn REPLACES httpd's socket close, so frontdoor_on_close() must close the socket.
     cfg.httpd.close_fn = frontdoor_on_close;
     cfg.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
+    cfg.tls_handshake_timeout_ms = kTlsHandshakeTimeoutMs; // handshake happens before open_fn
     cfg.port_secure = 443;
     cfg.prvtkey_pem = keyPem;
     cfg.prvtkey_len = keyLen + 1;

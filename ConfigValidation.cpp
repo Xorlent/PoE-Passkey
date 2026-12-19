@@ -90,6 +90,21 @@ bool validateConfiguration() {
     }
 
     // ---- Rate limiting ----
+    if (kHttpBodyReadTimeoutMs == 0 || kHttpBodyReadTimeoutMs > 30000) {
+        fail("kHttpBodyReadTimeoutMs must be in 1..30000 ms.");
+    }
+    if (kHttpConnectionMaxLifetimeMs == 0 || kHttpConnectionMaxLifetimeMs > 30000) {
+        fail("kHttpConnectionMaxLifetimeMs must be in 1..30000 ms.");
+    }
+    if (kTlsHandshakeTimeoutMs == 0 || kTlsHandshakeTimeoutMs > 30000) {
+        fail("kTlsHandshakeTimeoutMs must be in 1..30000 ms.");
+    }
+    if (kRequestWindowMs == 0 || kMaxRequestsPerWindowPerIP == 0) {
+        fail("kRequestWindowMs and kMaxRequestsPerWindowPerIP must be > 0.");
+    }
+    if (kCeremonyWindowMs == 0 || kMaxCeremonyRequestsPerWindowPerIP == 0) {
+        fail("kCeremonyWindowMs and kMaxCeremonyRequestsPerWindowPerIP must be > 0.");
+    }
     if (kThrottleWindowMs == 0) {
         fail("kThrottleWindowMs must be > 0.");
     }

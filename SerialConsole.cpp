@@ -26,24 +26,21 @@
 #include <mbedtls/bignum.h>
 #include <mbedtls/ecdsa.h>
 #include <mbedtls/ecp.h>
+#include <mbedtls/sha512.h>
 
 // Static buffers (not on the 8 KB loopTask stack); the console is single-threaded.
 static char s_pem_raw[MAX_CERT_PEM_LEN + 1];
 static char s_cert_pem[MAX_CERT_PEM_LEN + 1];
 static char s_key_pem[MAX_KEY_PEM_LEN + 1];
 
-// How long a certificate paste must be silent before it is finished (a chain arrives in one
-// paste, so the first "-----END " can't end it). The key prompt passes 0 (one block only).
-static const uint32_t kPemQuietMs = 500;
-
 static void print_help() {
     Log.println("Commands:");
     Log.println("  import        import the TLS certificate and private key (prompts for both)");
     Log.println("  status        show TLS material status");
     Log.println("  clear-cert    remove the imported certificate");
-    Log.println("  clear-key     remove the imported private key");
+    Log.println("  clear-key     erase TLS material from NVS (private key and certificate)");
     Log.println("  stats         show heap, socket table and L2 gate telemetry");
-    Log.println("  selftest      run the crypto self-test (P-256 point validation + ES256)");
+    Log.println("  selftest      run the crypto self-test (P-256/P-384 point validation + ES256/ES384)");
     Log.println("  creds         list stored passkeys (and how full the store is)");
     Log.println("  blocks        list blocked IPs (each block also logs its reason)");
     Log.println("  unblock <ip>  remove one IP from the blocklist");
@@ -69,121 +66,265 @@ void memory_report(const char* when) {
     );
 }
 
-// Read a PEM from Serial until BEGIN + END markers are present. `quietMs`: 0 = stop at the
-// first complete block (key); >0 = stop once quiet, so a chain arrives in one paste.
-static int read_pem(char* buf, size_t cap, uint32_t quietMs) {
+// True when a line is exactly END, ignoring surrounding spaces/tabs.
+static bool pem_is_end_line(const char* s, size_t n) {
+    size_t a = 0, b = n;
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
+    return (b - a == 3) && (memcmp(s + a, "END", 3) == 0);
+}
+
+// Read raw PEM text until an END line, which is removed; buf is NUL-terminated.
+// On overflow, discard input until END or a short quiet timeout.
+static int read_pem_until_end(char* buf, size_t cap) {
+    if (!buf || cap < 2) return -1;
     size_t len = 0;
-    uint32_t start = millis();
-    uint32_t lastReport = millis();
-    uint32_t lastByteMs = 0;
+    bool overflow = false;
+    size_t lineStart = 0;
+    char line[16];
+    size_t lineLen = 0;
+    bool lineLong = false;
 
-    Log.println("Reading... (paste the PEM now)");
+    const uint32_t start = millis();
+    uint32_t lastReport = start;
+    uint32_t lastByteMs = start;
+    uint32_t overflowStart = 0;
 
-    // The bound is checked inside the drain (a fast USB burst would otherwise overrun `buf`).
-    while (len < cap - 1) {
-        bool gotBytes = false;
-        while (len < cap - 1 && Serial.available()) {
-            char c = (char)Serial.read();
+    Log.println("Reading... (paste the PEM, then type END on a new line and press Enter)");
+
+    for (;;) {
+        while (Serial.available()) {
+            const char c = (char)Serial.read();
             if (c == '\r') continue; // normalize CRLF -> LF
-            buf[len++] = c;
-            gotBytes = true;
-        }
-        buf[len] = 0;
-        if (gotBytes) {
+
+            if (c == '\n') {
+                const bool sentinel = !lineLong && pem_is_end_line(line, lineLen);
+                if (sentinel) {
+                    if (overflow) {
+                        Log.printf("PEM too large: %u bytes is the most this buffer holds. "
+                                      "Import aborted; nothing was changed.\n",
+                                      (unsigned)(cap - 1));
+                        return -1;
+                    }
+                    len = lineStart;
+                    buf[len] = 0;
+                    Log.printf("Received %u bytes.\n", (unsigned)len);
+                    return (int)len;
+                }
+                if (!overflow) {
+                    if (len + 1 >= cap) {
+                        overflow = true;
+                        overflowStart = millis();
+                    } else {
+                        buf[len++] = '\n';
+                    }
+                }
+                lineLen = 0;
+                lineLong = false;
+                lineStart = len;
+                lastByteMs = millis();
+                continue;
+            }
+
+            // Track the current line separately so END detection survives overflow.
+            if (lineLen < sizeof(line)) {
+                line[lineLen++] = c;
+            } else {
+                lineLong = true;
+            }
+
+            if (!overflow) {
+                if (len + 1 >= cap) {
+                    overflow = true;
+                    overflowStart = millis();
+                } else {
+                    buf[len++] = c;
+                }
+            }
             lastByteMs = millis();
         }
+        buf[len] = 0;
 
-        // Progress so the user can see the firmware is still receiving.
-        if (len > 0 && (millis() - lastReport) > 2000) {
+        const uint32_t now = millis();
+        if (!overflow && len > 0 && (now - lastReport) > 2000) {
             Log.printf("  (%u bytes received so far)\n", (unsigned)len);
-            lastReport = millis();
+            lastReport = now;
         }
-
-        const char* end = strstr(buf, "-----END ");
-        if (strstr(buf, "-----BEGIN ") && end && strstr(end + 9, "-----")) {
-            // One complete block is present. Either that is the whole paste (quietMs == 0),
-            // or the paste has gone quiet - which is how a chain's later blocks join it.
-            if (quietMs == 0 || (lastByteMs != 0 && (millis() - lastByteMs) >= quietMs)) {
-                Log.printf("Received %u bytes.\n", (unsigned)len);
-                return (int)len;
-            }
+        if (overflow && (now - lastByteMs > 3000 || now - overflowStart > 15000)) {
+            Log.printf("PEM too large: %u bytes is the most this buffer holds. "
+                          "Import aborted; nothing was changed.\n",
+                          (unsigned)(cap - 1));
+            return -1;
         }
-        if (millis() - start > 60000) { // 60-second timeout
-            Log.printf("Timed out after %u bytes. BEGIN marker: %s, END marker: %s\n",
-                          (unsigned)len,
-                          strstr(buf, "-----BEGIN ") ? "found" : "MISSING",
-                          strstr(buf, "-----END ") ? "found" : "MISSING");
+        if (now - start > 60000) {
+            Log.println("Timed out waiting for END. Import aborted; nothing was changed.");
             return -1;
         }
         delay(5);
     }
-
-    // Buffer full (a complete PEM already returned): report it, and drain the rest so the tail
-    // can't be read back as a console command.
-    while (Serial.available()) {
-        Serial.read();
-    }
-    Log.printf("PEM too large: %u bytes is the most this buffer holds (one certificate or "
-                  "key). Paste a shorter chain, or put the PEM in Config.h instead.\n",
-                  (unsigned)(cap - 1));
-    return -1;
 }
 
-// Rebuild multi-line PEM (input may be one line). Strips whitespace, wraps base64 at 64.
-// Fails (0) rather than truncating. `keepAll`: false keeps the first block only (key);
-// true concatenates all blocks (a certificate chain).
-static size_t normalize_pem(const char* in, size_t inLen, char* out, size_t outCap,
-                            bool keepAll) {
-    (void)inLen;
-    if (out == nullptr || outCap == 0) return 0;
+static bool pem_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
 
-    size_t o = 0;
-    bool any = false;
+static bool pem_is_space_or_tab(char c) {
+    return c == ' ' || c == '\t' || c == '\r';
+}
+
+static bool pem_fail(char* why, size_t whyCap, const char* msg) {
+    if (why && whyCap) snprintf(why, whyCap, "%s", msg);
+    return false;
+}
+
+static bool pem_type_eq(const char* t, size_t n, const char* want) {
+    const size_t wl = strlen(want);
+    return n == wl && memcmp(t, want, wl) == 0;
+}
+
+// Strict full-input PEM parser: validates types, BEGIN/END pairing and body characters,
+// and canonicalizes output at 64 columns. certificates=true allows a chain.
+static bool normalize_pem(const char* in, size_t inLen, char* out, size_t outCap,
+                          bool certificates, char* why, size_t whyCap) {
+    if (why && whyCap) why[0] = 0;
+    if (!in || !out || outCap == 0) return pem_fail(why, whyCap, "missing PEM buffer");
+
+    const char* const end = in + inLen;
     const char* p = in;
-    for (;;) {
-        const char* begin = strstr(p, "-----BEGIN ");
-        if (!begin) break;
-        const char* end = strstr(begin, "-----END ");
-        if (!end) break;
+    size_t o = 0;
+    size_t blocks = 0;
+    size_t keyBlocks = 0;
 
-        const char* headerClose = strstr(begin + 11, "-----");
-        if (!headerClose || headerClose >= end) break;
-        headerClose += 5;
-        const char* footerClose = strstr(end + 9, "-----");
-        if (!footerClose) break;
-        footerClose += 5;
+    while (p < end) {
+        while (p < end && pem_ws(*p)) ++p;
+        if (p == end) break;
 
-        size_t headerLen = (size_t)(headerClose - begin);
-        if (o + headerLen + 1 > outCap) return 0;
-        memcpy(out + o, begin, headerLen);
-        o += headerLen;
-        out[o++] = '\n';
+        if ((size_t)(end - p) < 11 || memcmp(p, "-----BEGIN ", 11) != 0) {
+            snprintf(why, whyCap, "unexpected data outside a PEM block (byte %u)",
+                     (unsigned)(p - in));
+            return false;
+        }
+        p += 11;
+        const char* typeStart = p;
+        while (p < end && (size_t)(end - p) >= 5 && memcmp(p, "-----", 5) != 0) {
+            if (*p == '\n' || *p == '\r') break;
+            ++p;
+        }
+        if (p >= end || (size_t)(end - p) < 5 || memcmp(p, "-----", 5) != 0) {
+            return pem_fail(why, whyCap, "malformed BEGIN header line");
+        }
+        const size_t typeLen = (size_t)(p - typeStart);
+        p += 5;
+        while (p < end && pem_is_space_or_tab(*p)) ++p;
+        if (p < end && *p == '\n') ++p; // optional newline; single-line body allowed
+
+        const bool isCert = pem_type_eq(typeStart, typeLen, "CERTIFICATE");
+        const bool isPriv = pem_type_eq(typeStart, typeLen, "PRIVATE KEY") ||
+                            pem_type_eq(typeStart, typeLen, "EC PRIVATE KEY");
+        if (certificates) {
+            if (!isCert) {
+                snprintf(why, whyCap, "block %u is not a CERTIFICATE block", (unsigned)(blocks + 1));
+                return false;
+            }
+        } else {
+            if (!isPriv) {
+                snprintf(why, whyCap,
+                         "block %u must be PRIVATE KEY or EC PRIVATE KEY", (unsigned)(blocks + 1));
+                return false;
+            }
+            ++keyBlocks;
+            if (keyBlocks > 1) {
+                return pem_fail(why, whyCap, "more than one private key block");
+            }
+        }
+
+        const char* footer = nullptr;
+        for (const char* q = p; q < end; ++q) {
+            if ((size_t)(end - q) >= 11 && memcmp(q, "-----BEGIN ", 11) == 0) {
+                snprintf(why, whyCap,
+                         "block %u has a nested BEGIN before END (missing END marker)",
+                         (unsigned)(blocks + 1));
+                return false;
+            }
+            if ((size_t)(end - q) >= 9 && memcmp(q, "-----END ", 9) == 0) {
+                footer = q;
+                break;
+            }
+        }
+        if (!footer) {
+            snprintf(why, whyCap,
+                     "block %u has no matching END marker (truncated PEM)", (unsigned)(blocks + 1));
+            return false;
+        }
+
+        if (o + 11 + typeLen + 6 > outCap) {
+            return pem_fail(why, whyCap, "PEM output too large");
+        }
+        memcpy(out + o, "-----BEGIN ", 11); o += 11;
+        memcpy(out + o, typeStart, typeLen); o += typeLen;
+        memcpy(out + o, "-----\n", 6); o += 6;
 
         size_t col = 0;
-        for (const char* q = headerClose; q < end; ++q) {
-            char c = *q;
-            if (c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
-            // Room for this character, a possible line break and the NUL.
-            if (o + 3 > outCap) return 0;
+        size_t bodyChars = 0;
+        for (const char* q = p; q < footer; ++q) {
+            const char c = *q;
+            if (pem_ws(c)) continue;
+            const bool isB64 = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                               (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+            if (!isB64) {
+                snprintf(why, whyCap, "block %u: invalid character in PEM body (byte %u)",
+                         (unsigned)(blocks + 1), (unsigned)(q - in));
+                return false;
+            }
+            if (o + 3 > outCap) return pem_fail(why, whyCap, "PEM output too large");
             out[o++] = c;
+            ++bodyChars;
             if (++col == 64) { out[o++] = '\n'; col = 0; }
+        }
+        if (bodyChars == 0) {
+            snprintf(why, whyCap, "block %u has an empty PEM body", (unsigned)(blocks + 1));
+            return false;
         }
         if (col != 0) out[o++] = '\n';
 
-        size_t footerLen = (size_t)(footerClose - end);
-        if (o + footerLen + 2 > outCap) return 0;   // footer + '\n' + NUL
-        memcpy(out + o, end, footerLen);
-        o += footerLen;
-        out[o++] = '\n';
+        const char* f = footer + 9;
+        if ((size_t)(end - f) < typeLen + 5 ||
+            memcmp(f, typeStart, typeLen) != 0 ||
+            memcmp(f + typeLen, "-----", 5) != 0) {
+            snprintf(why, whyCap, "block %u: END marker does not match BEGIN",
+                     (unsigned)(blocks + 1));
+            return false;
+        }
+        f += typeLen + 5;
+        while (f < end && pem_is_space_or_tab(*f)) ++f;
+        if (f < end && *f != '\n') {
+            snprintf(why, whyCap, "block %u: unexpected text after END marker",
+                     (unsigned)(blocks + 1));
+            return false;
+        }
+        if (f < end && *f == '\n') ++f;
 
-        any = true;
-        if (!keepAll) break;
-        p = footerClose;
+        if (o + 9 + typeLen + 6 > outCap) {
+            return pem_fail(why, whyCap, "PEM output too large");
+        }
+        memcpy(out + o, "-----END ", 9); o += 9;
+        memcpy(out + o, typeStart, typeLen); o += typeLen;
+        memcpy(out + o, "-----\n", 6); o += 6;
+
+        p = f;
+        ++blocks;
     }
 
-    if (!any || o + 1 > outCap) return 0;
+    if (blocks == 0) {
+        return pem_fail(why, whyCap, certificates ? "no CERTIFICATE PEM blocks found"
+                                                  : "no private key PEM block found");
+    }
+    if (!certificates && keyBlocks != 1) {
+        return pem_fail(why, whyCap, "expected exactly one private key PEM block");
+    }
+    if (o + 1 > outCap) return pem_fail(why, whyCap, "PEM output too large");
     out[o] = 0;
-    return o;
+    return true;
 }
 
 // Guided import: certificate (a chain is fine), then the private key. Nothing is
@@ -191,47 +332,49 @@ static size_t normalize_pem(const char* in, size_t inLen, char* out, size_t outC
 static void do_import() {
     // 1. Certificate. One paste may carry the whole chain - leaf first, then any
     // intermediates - because that is what a client needs when the leaf is not signed by a
-    // directly-trusted root. The read finishes when the paste goes quiet (kPemQuietMs).
-    Log.println("Paste the certificate PEM (leaf first; intermediates after it, if any):");
-    int n = read_pem(s_pem_raw, MAX_CERT_PEM_LEN, kPemQuietMs);
+    // directly-trusted root.
+    Log.println("Paste the certificate PEM (leaf first; intermediates after it, if any),");
+    Log.println("then type END on a new line and press Enter:");
+    int n = read_pem_until_end(s_pem_raw, MAX_CERT_PEM_LEN);
     if (n < 0) {
-        Log.println("Import aborted (timeout or too large). Nothing was changed.");
+        Log.println("Import aborted; nothing was changed.");
         return;
     }
-    const size_t cl = normalize_pem(s_pem_raw, (size_t)n, s_cert_pem, MAX_CERT_PEM_LEN, true);
-    if (cl == 0) {
-        Log.println("Invalid certificate PEM (missing BEGIN/END markers). Import aborted.");
+    char why[160];
+    if (!normalize_pem(s_pem_raw, (size_t)n, s_cert_pem, MAX_CERT_PEM_LEN,
+                       /*certificates=*/true, why, sizeof(why))) {
+        Log.printf("Rejected certificate PEM: %s. Import aborted; nothing was changed.\n", why);
         return;
     }
-    // Refuse the wrong KIND of PEM here, rather than storing it and letting the server fail to
-    // start: the realistic way to get it wrong is pasting a chain in two steps, which leaves
-    // the intermediate in the input buffer for the KEY prompt below.
-    if (strstr(s_cert_pem, "CERTIFICATE-----") == nullptr) {
-        Log.println("That is not a certificate PEM (expected -----BEGIN CERTIFICATE-----). "
-                       "Import aborted.");
-        return;
-    }
+    const size_t cl = strlen(s_cert_pem);
 
-    // 2. Private key. One block, and the read finishes at its END marker (quietMs 0) so a
-    // second block in the paste - the EC PARAMETERS an `openssl ecparam -genkey` key file
-    // carries - cannot be swallowed into the key.
-    Log.println("Paste the private key PEM and press Enter:");
-    n = read_pem(s_pem_raw, MAX_KEY_PEM_LEN, 0);
+    // 2. Private key: exactly one private-key block.
+    Log.println("Paste the private key PEM, then type END on a new line and press Enter:");
+    n = read_pem_until_end(s_pem_raw, MAX_KEY_PEM_LEN);
     if (n < 0) {
-        Log.println("Import aborted (timeout or too large). Nothing was changed.");
+        Log.println("Import aborted; nothing was changed.");
         return;
     }
-    const size_t kl = normalize_pem(s_pem_raw, (size_t)n, s_key_pem, MAX_KEY_PEM_LEN, false);
-    if (kl == 0) {
-        Log.println("Invalid private key PEM (missing BEGIN/END markers). Import aborted.");
+    if (!normalize_pem(s_pem_raw, (size_t)n, s_key_pem, MAX_KEY_PEM_LEN,
+                       /*certificates=*/false, why, sizeof(why))) {
+        Log.printf("Rejected private key PEM: %s. Import aborted; nothing was changed.\n", why);
         return;
     }
-    // Matches PKCS#8 ("BEGIN PRIVATE KEY"), SEC1 ("BEGIN EC PRIVATE KEY") and the legacy RSA
-    // form - but not a certificate, which is what a chain pasted in two steps would leave here.
-    if (strstr(s_key_pem, "PRIVATE KEY-----") == nullptr) {
-        Log.println("That is not a private key PEM (expected -----BEGIN PRIVATE KEY----- or "
-                       "-----BEGIN EC PRIVATE KEY-----). Import aborted.");
-        return;
+    const size_t kl = strlen(s_key_pem);
+
+    // 2b. TLS key policy: ECDSA P-384 leaf + matching P-384 private key; CA certificates in
+    // the pasted chain may be RSA (>= 2048-bit) or ECDSA P-384/P-521, but P-256 CA keys are
+    // rejected. Validate both halves (and that they match) BEFORE burning an eFuse or erasing
+    // anything, so a rejected paste leaves the device exactly as it was.
+    {
+        char why[256];
+        if (!certstore_validate_tls_policy(s_cert_pem, cl, s_key_pem, kl, why, sizeof(why))) {
+            Log.printf("Rejected: %s.\n", why);
+            Log.println("Leaf + key must be ECDSA P-384; CA certs may be RSA (>=2048-bit) or "
+                        "ECDSA P-384/P-521 (no P-256 CA). Import aborted; nothing was changed.");
+            return;
+        }
+        Log.println("Key policy check passed: ECDSA P-384 leaf + matching key, CA chain allowed.");
     }
 
     // 3. Policy: with kAtRestWrapRequired the key is burned here, once; renewal finds it present.
@@ -254,17 +397,18 @@ static void do_import() {
         }
     }
 
-    // 4. Erase the partition first so no earlier plaintext record survives.
-    if (atrest_key_state() == ATREST_KEY_OK) {
-        if (!certstore_wipe_partition()) {
-            Log.println("Could not erase the TLS partition. Import aborted.");
-            return;
-        }
+    // 4. Erase the full TLS partition before writing so no stale plaintext key remains.
+    if (!certstore_wipe_partition()) {
+        Log.println("Could not erase the TLS partition. Import aborted.");
+        return;
     }
 
     // 5. Store both halves (sealed whenever a wrapping key is present).
     if (!certstore_save_cert(s_cert_pem, cl)) {
         Log.println("Failed to save certificate. Import aborted.");
+        if (!certstore_clear_key()) {
+            Log.println("WARNING: could not erase the TLS partition after the failed save.");
+        }
         return;
     }
     // Say how much was stored, not just that it worked: a chain that arrived incomplete
@@ -278,7 +422,11 @@ static void do_import() {
                   certstore_cert_material() == CERT_MATERIAL_SEALED ? "sealed" : "plaintext");
 
     if (!certstore_save_key(s_key_pem, kl)) {
-        Log.println("Failed to save private key. Import aborted (certificate was saved).");
+        Log.println("Failed to save private key. Erasing TLS partition to remove any partial key material...");
+        if (!certstore_clear_key()) {
+            Log.println("WARNING: could not erase the TLS partition after the failed save.");
+        }
+        Log.println("Import aborted; no TLS material is stored.");
         return;
     }
     Log.printf("Private key saved: %u bytes (%s).\n", (unsigned)kl,
@@ -302,9 +450,11 @@ static bool print_credential(const StoredCredential* c, const CredRuntime* rt, v
     const char* boot = (rt->usedThisBoot < 0) ? "boot state unknown"
                                               : (rt->usedThisBoot ? "used this boot" : "not used this boot");
     // Sanitized: a corrupt/foreign blob need not obey the enrollment whitelist.
+    const char* alg = (c->alg == PASSKEY_ALG_ES384) ? "ES384"
+                    : (c->alg == PASSKEY_ALG_ES256) ? "ES256" : "alg?";
     Log.printf("  %u: ", (unsigned)++st->shown);
     safe_print(c->email, MAX_EMAIL_LEN);
-    Log.printf(" (%s, %s", ever, boot);
+    Log.printf(" (%s, %s, %s%s", ever, boot, alg, rt->stateMalformed ? ", STATE ERROR" : "");
 
     // Last-used date in UTC (the device has no timezone).
     if (rt->lastSeenUnix) {
@@ -330,7 +480,7 @@ static void print_credentials() {
 }
 
 // ---------------------------------------------------------------------------
-// selftest: exercise the P-256 point validation and the ES256 path.
+// selftest: exercise the P-256/P-384 point validation and the ES256/ES384 paths.
 // ---------------------------------------------------------------------------
 
 // mbedTLS RNG callback, backed by the ESP32 hardware RNG (via crypto_random).
@@ -354,10 +504,12 @@ static size_t der_encode_int(const uint8_t* v, size_t n, uint8_t* out) {
     return 2 + pad + len;
 }
 
-static size_t rs_to_der(const uint8_t r[32], const uint8_t s[32], uint8_t* out, size_t cap) {
-    uint8_t ri[35], si[35];
-    const size_t rl = der_encode_int(r, 32, ri);
-    const size_t sl = der_encode_int(s, 32, si);
+static size_t rs_to_der(const uint8_t* r, const uint8_t* s, size_t n,
+                        uint8_t* out, size_t cap) {
+    uint8_t ri[CRYPTO_P384_COORD_LEN + 3], si[CRYPTO_P384_COORD_LEN + 3];
+    if (n == 0 || n > CRYPTO_P384_COORD_LEN) return 0;
+    const size_t rl = der_encode_int(r, n, ri);
+    const size_t sl = der_encode_int(s, n, si);
     const size_t body = rl + sl;
     if (2 + body > cap) return 0;
     out[0] = 0x30;
@@ -370,7 +522,7 @@ static size_t rs_to_der(const uint8_t r[32], const uint8_t s[32], uint8_t* out, 
 bool run_selftest() {
     int failures = 0;
 
-    // Generator point G (a known-valid P-256 point).
+    // Generator point G and p - 1 for P-256.
     static const uint8_t gx[32] = { 0x6b,0x17,0xd1,0xf2,0xe1,0x2c,0x42,0x47,0xf8,0xbc,0xe6,0xe5,0x63,0xa4,0x40,0xf2,0x77,0x03,0x7d,0x81,0x2d,0xeb,0x33,0xa0,0xf4,0xa1,0x39,0x45,0xd8,0x98,0xc2,0x96 };
     static const uint8_t gy[32] = { 0x4f,0xe3,0x42,0xe2,0xfe,0x1a,0x7f,0x9b,0x8e,0xe7,0xeb,0x4a,0x7c,0x0f,0x9e,0x16,0x2b,0xce,0x33,0x57,0x6b,0x31,0x5e,0xce,0xcb,0xb6,0x40,0x68,0x37,0xbf,0x51,0xf5 };
     static const uint8_t zero[32] = { 0 };
@@ -378,10 +530,48 @@ bool run_selftest() {
     static const uint8_t pm1[32] = { 0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfe };
     static const uint8_t one[32] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 };
 
+    // Generator point G and p - 1 for P-384 (NIST FIPS 186-4 / SEC 2).
+    static const uint8_t gx384[48] = {
+        0xaa,0x87,0xca,0x22,0xbe,0x8b,0x05,0x37,0x8e,0xb1,0xc7,0x1e,
+        0xf3,0x20,0xad,0x74,0x6e,0x1d,0x3b,0x62,0x8b,0xa7,0x9b,0x98,
+        0x59,0xf7,0x41,0xe0,0x82,0x54,0x2a,0x38,0x55,0x02,0xf2,0x5d,
+        0xbf,0x55,0x29,0x6c,0x3a,0x54,0x5e,0x38,0x72,0x76,0x0a,0xb7 };
+    static const uint8_t gy384[48] = {
+        0x36,0x17,0xde,0x4a,0x96,0x26,0x2c,0x6f,0x5d,0x9e,0x98,0xbf,
+        0x92,0x92,0xdc,0x29,0xf8,0xf4,0x1d,0xbd,0x28,0x9a,0x14,0x7c,
+        0xe9,0xda,0x31,0x13,0xb5,0xf0,0xb8,0xc0,0x0a,0x60,0xb1,0xce,
+        0x1d,0x7e,0x81,0x9d,0x7a,0x43,0x1d,0x7c,0x90,0xea,0x0e,0x5f };
+    static const uint8_t zero384[48] = { 0 };
+    // p - 1 (the P-384 prime minus one).
+    static const uint8_t pm1_384[48] = {
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfe,0xff,0xff,0xff,0xff,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xfe };
+    static const uint8_t one384[48] = {
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 };
+
     if (!crypto_p256_pubkey_valid(gx, gy)) ++failures;
     if (crypto_p256_pubkey_valid(zero, zero)) ++failures;
     if (crypto_p256_pubkey_valid(pm1, zero)) ++failures;
     if (crypto_p256_pubkey_valid(one, one)) ++failures;
+
+    if (!crypto_p384_pubkey_valid(gx384, gy384)) ++failures;
+    if (crypto_p384_pubkey_valid(zero384, zero384)) ++failures;
+    if (crypto_p384_pubkey_valid(pm1_384, zero384)) ++failures;
+    if (crypto_p384_pubkey_valid(one384, one384)) ++failures;
+
+    // Cross-curve confusion: the P-256 generator (right-aligned or left-aligned) must not
+    // pass as a P-384 point, and vice versa.
+    {
+        uint8_t px[48] = { 0 }, py[48] = { 0 };
+        memcpy(px, gx, 32);
+        memcpy(py, gy, 32);
+        if (crypto_p384_pubkey_valid(px, py)) ++failures;
+        if (crypto_p384_pubkey_valid(px + 16, py + 16)) ++failures;
+        if (crypto_p256_pubkey_valid(gx384 + 16, gy384 + 16)) ++failures;
+    }
 
     // Regression: a degenerate key must fail verification regardless of the
     // signature (the guard runs before any signature parsing).
@@ -389,9 +579,10 @@ bool run_selftest() {
         static const uint8_t msg[] = "PoE-Passkey selftest";
         uint8_t junk[8] = { 0 };
         if (crypto_verify_es256(zero, zero, msg, sizeof(msg) - 1, junk, sizeof(junk))) ++failures;
+        if (crypto_verify_es384(zero384, zero384, msg, sizeof(msg) - 1, junk, sizeof(junk))) ++failures;
     }
 
-    // End-to-end positive: generate a key, sign, and verify through the real path.
+    // End-to-end positive ES256: generate a P-256 key, sign SHA-256, verify via ES256.
     {
         static const uint8_t msg[] = "PoE-Passkey selftest";
         mbedtls_ecp_group grp;
@@ -425,13 +616,74 @@ bool run_selftest() {
         if (mbedtls_mpi_write_binary(&r, rbuf, sizeof(rbuf)) != 0) goto pos_done;
         if (mbedtls_mpi_write_binary(&s, sbuf, sizeof(sbuf)) != 0) goto pos_done;
 
-        derLen = rs_to_der(rbuf, sbuf, der, sizeof(der));
+        derLen = rs_to_der(rbuf, sbuf, 32, der, sizeof(der));
         if (derLen == 0) goto pos_done;
 
         if (!crypto_verify_es256(pub + 1, pub + 33, msg, sizeof(msg) - 1, der, derLen)) goto pos_done;
+        // Tampered message must fail.
+        {
+            uint8_t bad[sizeof(msg)];
+            memcpy(bad, msg, sizeof(msg));
+            bad[0] ^= 0x01;
+            if (crypto_verify_es256(pub + 1, pub + 33, bad, sizeof(msg) - 1, der, derLen)) goto pos_done;
+        }
         ok = true;
 
     pos_done:
+        mbedtls_ecp_point_free(&Q);
+        mbedtls_ecp_group_free(&grp);
+        mbedtls_mpi_free(&d);
+        mbedtls_mpi_free(&r);
+        mbedtls_mpi_free(&s);
+        if (!ok) ++failures;
+    }
+
+    // End-to-end positive ES384: generate a P-384 key, sign SHA-384, verify via ES384.
+    {
+        static const uint8_t msg[] = "PoE-Passkey selftest";
+        mbedtls_ecp_group grp;
+        mbedtls_ecp_point Q;
+        mbedtls_mpi d, r, s;
+        mbedtls_ecp_group_init(&grp);
+        mbedtls_ecp_point_init(&Q);
+        mbedtls_mpi_init(&d);
+        mbedtls_mpi_init(&r);
+        mbedtls_mpi_init(&s);
+
+        bool ok = false;
+        uint8_t hash[48] = { 0 };
+        uint8_t pub[97] = { 0 };
+        size_t pubLen = 0;
+        uint8_t rbuf[48] = { 0 }, sbuf[48] = { 0 };
+        uint8_t der[104] = { 0 };
+        size_t derLen = 0;
+
+        if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP384R1) != 0) goto pos384_done;
+        if (mbedtls_ecp_gen_keypair(&grp, &d, &Q, selftest_rng, nullptr) != 0) goto pos384_done;
+
+        mbedtls_sha512(msg, sizeof(msg) - 1, hash, 1 /* SHA-384 */);
+        if (mbedtls_ecdsa_sign(&grp, &r, &s, &d, hash, sizeof(hash), selftest_rng, nullptr) != 0) goto pos384_done;
+
+        if (mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED, &pubLen, pub, sizeof(pub)) != 0) goto pos384_done;
+        if (pubLen != 97 || pub[0] != 0x04) goto pos384_done;
+
+        if (mbedtls_mpi_write_binary(&r, rbuf, sizeof(rbuf)) != 0) goto pos384_done;
+        if (mbedtls_mpi_write_binary(&s, sbuf, sizeof(sbuf)) != 0) goto pos384_done;
+
+        derLen = rs_to_der(rbuf, sbuf, 48, der, sizeof(der));
+        if (derLen == 0) goto pos384_done;
+
+        if (!crypto_verify_es384(pub + 1, pub + 49, msg, sizeof(msg) - 1, der, derLen)) goto pos384_done;
+        // Tampered message must fail.
+        {
+            uint8_t bad[sizeof(msg)];
+            memcpy(bad, msg, sizeof(msg));
+            bad[0] ^= 0x01;
+            if (crypto_verify_es384(pub + 1, pub + 49, bad, sizeof(msg) - 1, der, derLen)) goto pos384_done;
+        }
+        ok = true;
+
+    pos384_done:
         mbedtls_ecp_point_free(&Q);
         mbedtls_ecp_group_free(&grp);
         mbedtls_mpi_free(&d);
@@ -689,7 +941,11 @@ void serial_console_poll() {
     } else if (cmd == "clear-cert") {
         Log.println(certstore_clear_cert() ? "Certificate cleared." : "No certificate to clear.");
     } else if (cmd == "clear-key") {
-        Log.println(certstore_clear_key() ? "Private key cleared." : "No key to clear.");
+        if (certstore_clear_key()) {
+            Log.println("Private key cleared: TLS partition erased (certificate removed too).");
+        } else {
+            Log.println("Failed to clear private key: TLS partition erase failed.");
+        }
     } else if (cmd == "wrap-status") {
         print_wrap_status();
     } else if (cmd == "wrap-key") {

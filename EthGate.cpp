@@ -1,7 +1,6 @@
 /*
- * EthGate.cpp - the Ethernet RX filter (see EthGate.h). We replace the netif
- * glue's input hook after ETH.begin(), register both the plain and *_info forms
- * (the P4 EMAC calls the latter), and release a dropped frame with free().
+ * EthGate.cpp - the Ethernet RX filter (see EthGate.h). Installs the *_info input
+ * hook after ETH.begin() (also used for plain input calls with info == NULL).
  */
 
 #include "EthGate.h"
@@ -30,6 +29,7 @@ static volatile uint32_t s_refusedFragment = 0;
 static volatile uint32_t s_refusedUnsupported = 0;   // unsupported ethertype / malformed frame
 // Log budget: first three log lines per reason.
 static uint8_t s_budgetIpv6 = 0, s_budgetFragment = 0, s_budgetUnsupported = 0, s_budgetGate = 0;
+static uint8_t s_budgetNoRoute = 0;
 
 // Frame layout (Ethernet II; only IPv4 is parsed). Default-deny: only ARP, 802.3
 // MAC Control and unfragmented IPv4 pass; everything else is refused before lwIP.
@@ -155,6 +155,16 @@ static esp_err_t eth_gate_input_info(esp_eth_handle_t ethHandle, uint8_t* buffer
     (void)priv;
     (void)info;
 
+    // Fail closed if invoked without routing state: drop and free the frame.
+    if (s_netif == nullptr || buffer == nullptr) {
+        if (buffer) free(buffer);
+        if (s_budgetNoRoute < 3) {
+            ++s_budgetNoRoute;
+            ESP_LOGW(TAG, "RX hook invoked without routing state; dropped frame");
+        }
+        return ESP_OK;
+    }
+
     s_frames = s_frames + 1;
 
     const uint16_t ethType = (length >= kEthHeaderLen + 2)
@@ -189,13 +199,6 @@ static esp_err_t eth_gate_input_info(esp_eth_handle_t ethHandle, uint8_t* buffer
     return esp_netif_receive(s_netif, buffer, length, NULL) == ESP_OK ? ESP_OK : ESP_FAIL;
 }
 
-// Same filter for a MAC without frame info; both forms are registered so the hook
-// survives a driver change in either direction.
-static esp_err_t eth_gate_input(esp_eth_handle_t ethHandle, uint8_t* buffer,
-                                uint32_t length, void* priv) {
-    return eth_gate_input_info(ethHandle, buffer, length, priv, nullptr);
-}
-
 bool eth_gate_begin(esp_eth_handle_t ethHandle, esp_netif_t* netif, uint16_t protectedPort) {
     if (s_active) {
         return true;
@@ -213,16 +216,12 @@ bool eth_gate_begin(esp_eth_handle_t ethHandle, esp_netif_t* netif, uint16_t pro
     s_netif = netif;
     s_port = protectedPort;
 
-    // Plain form first, *_info form last (the one this MAC invokes; it must stay).
-    esp_err_t err = esp_eth_update_input_path(ethHandle, eth_gate_input, nullptr);
-    if (err != ESP_OK) {
-        Log.printf("[gate] esp_eth_update_input_path failed: %d\n", (int)err);
-    }
-    err = esp_eth_update_input_path_info(ethHandle, eth_gate_input_info, nullptr);
+    // Install only the *_info hook; ESP-IDF's mediator falls back to it for plain input.
+    // The update is a single call, so no callback of ours is live if it fails.
+    const esp_err_t err =
+        esp_eth_update_input_path_info(ethHandle, eth_gate_input_info, nullptr);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_eth_update_input_path_info failed: %d", (int)err);
-        s_netif = nullptr;
-        s_port = 0;
         return false;
     }
 
